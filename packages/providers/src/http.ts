@@ -1,0 +1,62 @@
+import { abortable, invalid, ProviderError } from './stream.js';
+
+export type HttpClient = (url: string, init: RequestInit) => Promise<Response>;
+
+export function checkStatus(response: Response, now = Date.now()): void {
+  if (response.ok) return;
+  void response.body?.cancel().catch(() => {});
+  const { status, headers } = response;
+  const retry = headers.get('retry-after');
+  const exhausted = headers.get('x-ratelimit-remaining') === '0';
+  if (status === 429 || (status === 403 && (retry || exhausted))) {
+    const wait = retry && /^\d+(\.\d+)?$/.test(retry)
+      ? Math.ceil(Number(retry) * 1000) : Date.parse(retry ?? '') - now;
+    const reset = exhausted ? Number(headers.get('x-ratelimit-reset')) * 1000 - now : 0;
+    const delay = Math.max(0, Number.isSafeInteger(wait) ? wait : 0,
+      Number.isSafeInteger(reset) ? reset : 0);
+    throw new ProviderError('rate_limit', delay || 60_000);
+  }
+  if (status === 401 || status === 403) throw new ProviderError('auth_required');
+  if (status === 408 || status === 504) throw new ProviderError('timeout');
+  if (status >= 500) throw new ProviderError('unavailable');
+  invalid();
+}
+
+export function parseJson(text: string): unknown {
+  try { return JSON.parse(text); } catch { invalid(); }
+}
+
+export async function* bodyChunks(response: Response, signal: AbortSignal) {
+  if (!response.body) invalid();
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await abortable(reader.read(), signal);
+      if (chunk.done) return;
+      yield chunk.value;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+// Both stdio JSONL and SSE use newline framing. Do not flush a truncated last record.
+export async function* lines(chunks: AsyncIterable<Uint8Array>) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = '';
+  for await (const chunk of chunks) {
+    let decoded;
+    try { decoded = decoder.decode(chunk, { stream: true }); } catch { invalid(); }
+    const parts = decoded.split('\n');
+    for (const [index, part] of parts.entries()) {
+      pending += part;
+      if (pending.length > 4_000_000) invalid();
+      if (index === parts.length - 1) break;
+      yield pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+      pending = '';
+    }
+  }
+  invalid();
+}

@@ -1,2 +1,10 @@
 export { ProviderEventSchema, RoutineInputSchema } from '@turnstone/shared';
 export type { Provider, GitHubReader, RoutineScheduler, AuthController } from '@turnstone/shared';
+export { HISTORY_LIMIT, MockProvider, portableRequest, ProviderError, StreamingProvider } from './stream.js';
+export { OpenAIProvider, type OpenAIOptions } from './openai.js';
+export * from './oauth.js';
+export { createLogger } from './logger.js';
+export { CodexProvider } from './codex.js';
+export type { CodexOptions } from './codex-rpc.js';
+export { GitHubPullRequestReader, type GitHubOptions } from './github.js';
+export { PullRequestScheduler, type RoutineStore } from './routines.js';
