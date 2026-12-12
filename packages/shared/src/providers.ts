@@ -83,6 +83,9 @@ export const RoutineSchema = RoutineInputSchema.extend({
   lastSuccessAt: TimestampSchema.nullable(),
 });
 export type Routine = z.infer<typeof RoutineSchema>;
+// Internal scheduler snapshot. Never expose the fencing generation on the public Routine DTO.
+export const RoutineScanSchema = RoutineSchema.extend({ generation: z.int().nonnegative() });
+export type RoutineScan = z.infer<typeof RoutineScanSchema>;
 export interface RoutineScheduler {
   tick(now: number, signal: AbortSignal): Promise<void>;
 }

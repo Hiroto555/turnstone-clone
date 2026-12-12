@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { beforeAll, expect, it, onTestFinished } from 'vitest';
-import { RuntimeStore } from '../src/index.js';
+import { readSchema, RuntimeStore } from '../src/index.js';
 import { client, database, profile, seed, token } from './fixtures.js';
 
 const pkg = fileURLToPath(new URL('../', import.meta.url));
@@ -39,6 +39,39 @@ it('boots and shuts down the compiled private IPC entry without credentials in a
   proc.child.send({ type: 'stop' });
   expect(await proc.exit).toEqual([0, null]);
 });
+
+it.each([1, 2])('opens an existing v%i routine profile from concurrent Core processes', async version => {
+  const dataDir = profile();
+  const path = join(dataDir, 'runtime.sqlite');
+  const db = database(dataDir);
+  if (version === 1) db.exec(readSchema());
+  else {
+    new RuntimeStore(path).close();
+    db.exec('DROP TABLE routine_scans');
+  }
+  db.exec(`INSERT INTO bots VALUES ('p','P','','mock','test',0), ('b','B','','mock','test',0);
+    INSERT INTO threads VALUES ('t','p',0);
+    INSERT INTO routines VALUES ('r','t','b','org/repo',60000,1,60000,123);
+    INSERT INTO runs VALUES ('old','t','p',NULL,'old','succeeded',1,0,'done',NULL,0,0);
+    INSERT INTO routine_items VALUES ('r',42,'old')`);
+  const routine = { id: 'r', threadId: 't', childBotId: 'b', repository: 'org/repo',
+    intervalMs: 60_000, enabled: true, nextRunAt: 60_000, lastSuccessAt: 123 };
+  const processes = await Promise.all([launch({ dataDir }, true), launch({ dataDir }, true)]);
+  for (const proc of processes) {
+    expect(await proc.call('listRoutines', {})).toEqual([routine]);
+    proc.child.send({ type: 'stop' });
+    expect(await proc.exit).toEqual([0, null]);
+  }
+  const store = new RuntimeStore(path);
+  onTestFinished(() => store.close());
+  expect(store.routines.due(60_000)).toEqual([{ ...routine, generation: 0 }]);
+  const scan = store.routines.claim({ ...routine, generation: 0 }, 120_000);
+  expect(scan).toEqual({ ...routine, nextRunAt: 120_000, generation: 1 });
+  if (!scan) throw new Error('claim failed');
+  expect(store.routines.enqueue(scan, 42, 'duplicate')).toBe(false);
+  expect(store.routines.enqueue(scan, 43, 'new')).toBe(true);
+  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+}, 15_000);
 
 it.each(['root', 'child'])('quarantines a %s after three SIGKILLs without suppressing healthy work', async kind => {
   const dataDir = profile();

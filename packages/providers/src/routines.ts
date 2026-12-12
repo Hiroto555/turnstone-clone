@@ -1,20 +1,20 @@
 import {
-  MAX_RETRY_AFTER_MS, PullRequestSchema, RoutineSchema, TimestampSchema,
-  type GitHubReader, type PullRequest, type Routine, type RoutineScheduler,
+  MAX_RETRY_AFTER_MS, PullRequestSchema, RoutineScanSchema, TimestampSchema,
+  type GitHubReader, type PullRequest, type RoutineScan, type RoutineScheduler,
 } from '@turnstone/shared';
 import { invalid, ProviderError } from './stream.js';
 
-/** Synchronous Core transactions. claim checks enabled and the old nextRunAt.
- * Subsequent operations must fence on the claimed nextRunAt. enqueue atomically
+/** Synchronous Core transactions. claim checks enabled, generation and nextRunAt.
+ * Only the returned generation may write scan results. enqueue atomically
  * inserts (routine_id, pr_number), the isolated parent run and event or returns
  * false for a duplicate. Never append regular thread history to that run. */
 export interface RoutineStore {
-  due(now: number): Routine[];
-  claim(routine: Routine, nextRunAt: number): boolean;
-  has?(routine: Routine, prNumber: number): boolean;
-  enqueue(routine: Routine, prNumber: number, prompt: string): boolean;
-  success(routine: Routine, now: number): void;
-  defer(routine: Routine, retryAt: number): void;
+  due(now: number): RoutineScan[];
+  claim(routine: RoutineScan, nextRunAt: number): RoutineScan | false;
+  has?(routine: RoutineScan, prNumber: number): boolean;
+  enqueue(routine: RoutineScan, prNumber: number, prompt: string): boolean;
+  success(routine: RoutineScan, now: number): void;
+  defer(routine: RoutineScan, retryAt: number): void;
 }
 
 function prompt(pr: PullRequest) {
@@ -38,12 +38,12 @@ export class PullRequestScheduler implements RoutineScheduler {
     let failure: ProviderError | undefined;
     for (const row of this.store.due(now)) {
       signal.throwIfAborted();
-      const routine = RoutineSchema.parse(row);
-      if (!routine.enabled || routine.nextRunAt > now || this.active.has(routine.id)) continue;
-      if (this.reader.canRead && !this.reader.canRead(routine.repository)) continue;
-      const next = TimestampSchema.parse(now + routine.intervalMs);
-      if (!this.store.claim(routine, next)) continue;
-      routine.nextRunAt = next;
+      const due = RoutineScanSchema.parse(row);
+      if (!due.enabled || due.nextRunAt > now || this.active.has(due.id)) continue;
+      if (this.reader.canRead && !this.reader.canRead(due.repository)) continue;
+      const next = TimestampSchema.parse(now + due.intervalMs);
+      const routine = this.store.claim(due, next);
+      if (!routine) continue;
       this.active.add(routine.id);
       try {
         for await (const pr of this.reader.listOpen(routine.repository, signal)) {

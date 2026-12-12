@@ -1,11 +1,11 @@
-import type { GitHubReader, PullRequest, Routine } from '@turnstone/shared';
+import type { GitHubReader, PullRequest, Routine, RoutineScan } from '@turnstone/shared';
 import { expect, it, vi } from 'vitest';
 import { GitHubPullRequestReader, MockProvider, PullRequestScheduler, type RoutineStore } from '../src/index.js';
 
 const signal = new AbortController().signal;
-const routine: Routine = {
+const routine: RoutineScan = {
   id: 'job', threadId: 'thread', childBotId: 'bot', repository: 'org/repo', enabled: true,
-  nextRunAt: 0, lastSuccessAt: null, intervalMs: 60_000,
+  nextRunAt: 0, lastSuccessAt: null, intervalMs: 60_000, generation: 0,
 };
 function pr(number: number): PullRequest {
   return {
@@ -21,11 +21,12 @@ class Store implements RoutineStore {
   rows = [{ ...routine }];
   items = new Map<string, string>();
   due() { return this.rows.map(r => ({ ...r })); }
-  claim(row: Routine, next: number) {
+  claim(row: RoutineScan, next: number): RoutineScan | false {
     const stored = this.rows.find(r => r.id === row.id);
-    if (!stored?.enabled || stored.nextRunAt !== row.nextRunAt) return false;
+    if (!stored?.enabled || stored.nextRunAt !== row.nextRunAt || stored.generation !== row.generation) return false;
     stored.nextRunAt = next;
-    return true;
+    stored.generation++;
+    return { ...stored };
   }
   enqueue(row: Routine, number: number, prompt: string) {
     const key = row.id + '/' + number;
