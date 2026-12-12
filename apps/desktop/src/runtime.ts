@@ -34,7 +34,10 @@ export async function callCore<K extends Operation>(
     });
   if (!response.ok) throw new RuntimeError(ApiErrorSchema.parse(await response.json()).code);
   const parsed = output.parse(await response.json());
-  return output.parse(publicData(parsed, [endpoint.token])) as ApiOutput<K>;
+  const safe = publicData(parsed, [endpoint.token]);
+  if ((operation === 'readBrain' || operation === 'commitBrain') &&
+      JSON.stringify(parsed) !== JSON.stringify(safe)) throw new RuntimeError('masked_brain');
+  return output.parse(safe) as ApiOutput<K>;
 }
 
 function frame(block: string, threadId: string): RuntimeEvent | undefined {

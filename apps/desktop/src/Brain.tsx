@@ -41,12 +41,15 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
       if (!active) return;
       setBase(value);
       setDraft(value.entries);
-    }).catch(() => { if (active) setError('ファイルを開けません。接続とファイル形式を確認してください。'); })
+    }).catch(error => {
+      if (active) setError(error instanceof Error && error.message.includes('masked_brain')
+        ? '機密情報を含むため表示できません。元ファイルを直接編集してください。'
+        : 'ファイルを開けません。接続とファイル形式を確認してください。');
+    })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [api, botId, revision]);
   const changes = base ? diff(base.entries, draft) : [];
-  const masked = base?.entries.some(entry => entry.markdown.includes('[非表示]'));
   async function save() {
     if (!base || saving || !changes.length) return;
     setSaving(true);
@@ -69,8 +72,7 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
     {error && <p role="alert">{error}</p>}
     {conflict && <Conflicts {...conflict}/>}
     {loading && <p>読み込み中…</p>}
-    {masked && <p role="alert">機密情報を非表示にしています。元ファイルを直接編集してください。</p>}
-    {base && <fieldset disabled={saving || loading || masked} data-dirty={!!changes.length || !!conflict}>
+    {base && <fieldset disabled={saving || loading} data-dirty={!!changes.length || !!conflict}>
       {!draft.length && <p>まだ記憶がありません。項目ごとに Markdown で記録できます。</p>}
       {draft.map(({ id, markdown }, index) => <div className="card" key={id}>
         <div className="row"><code>{'<!-- entry:' + id + ' -->'}</code>

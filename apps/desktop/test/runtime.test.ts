@@ -9,6 +9,17 @@ afterEach(() => vi.unstubAllGlobals());
 const endpoint = { port: 8888, token: 'only-main' };
 const headers = { 'Content-Type': 'text/event-stream; charset=utf-8' };
 
+it('distinguishes literal Markdown from an unsafe redacted Brain base', async () => {
+  const scope = { kind: 'shared' };
+  const snapshot = (markdown: string) => ({ version: 1, scope, revision: 1, digest: 'a'.repeat(64),
+    entries: [{ id: 'a', markdown }], tombstones: [] });
+  const literal = snapshot('code=200 [非表示]');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(literal))
+    .mockResolvedValueOnce(Response.json(snapshot('?code=private'))));
+  await expect(callCore(endpoint, 'readBrain', [scope])).resolves.toEqual(literal);
+  await expect(callCore(endpoint, 'readBrain', [scope])).rejects.toThrow('masked_brain');
+});
+
 it('keeps repository DTOs valid after masking without losing short names or routine IDs', async () => {
   const routine = { id: 'watch', threadId: 't', childBotId: 'b', repository: 'acme/sk-tools',
     nextRunAt: 1, lastSuccessAt: null, intervalMs: 60000, enabled: true };

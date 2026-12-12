@@ -10,7 +10,7 @@ export function redact(text: string, secrets: readonly string[] = []): string {
     .replace(/\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[\w.-]+/gi, hidden)
     .replace(/\bBearer\s+[^\s"',;]+/gi, hidden)
     .replace(/(?:cookie|authorization)["']?\s*[:=][^\r\n]*/gi, hidden)
-    .replace(/(?:api[_-]?key|password|secret|(?:access|refresh|id)[_-]?token|token|code)["']?\s*[:=]\s*["']?[^\s"'&,;]+/gi, hidden)
+    .replace(/(?:api[_-]?key|password|secret|(?:access|refresh|id)[_-]?token|token|[?&]code|\bcode(?!\s*=\s*[1-5]\d{2}\b))["']?\s*[:=]\s*["']?[^\s"'&,;]+/gi, hidden)
     .replace(/https?:\/\/[^\s/@]+@/gi, hidden);
 }
 
