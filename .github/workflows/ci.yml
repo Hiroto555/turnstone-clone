@@ -22,4 +22,5 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      - run: pnpm test:chaos
       - run: pnpm build

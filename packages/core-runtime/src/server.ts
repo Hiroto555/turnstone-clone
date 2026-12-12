@@ -16,6 +16,7 @@ export interface RuntimeOptions extends WorkerOptions {
   dataDir: string;
   token: string;
   leaseMs?: number;
+  openStore?: (path: string, leaseMs?: number) => RuntimeStore;
   onCommit?: Parameters<RuntimeStore['onCommit']>[0];
 }
 
@@ -114,7 +115,8 @@ export async function startRuntime(options: RuntimeOptions) {
   if (!/^[A-Za-z0-9._~+/-]{32,256}={0,2}$/.test(options.token)) throw new Error('invalid_token');
   const expected = Buffer.from('Bearer ' + options.token);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
-  const store = new RuntimeStore(join(options.dataDir, 'runtime.sqlite'), options.leaseMs);
+  const path = join(options.dataDir, 'runtime.sqlite');
+  const store = options.openStore ? options.openStore(path, options.leaseMs) : new RuntimeStore(path, options.leaseMs);
   if (options.onCommit) store.onCommit(options.onCommit);
   let worker: Worker;
   try {

@@ -1,4 +1,5 @@
 import fs, { type FSWatcher } from 'node:fs';
+import { watch, type FSWatcher as DirectoryWatcher } from 'chokidar';
 import type { BrainSnapshot } from '@turnstone/shared';
 import { checkFile, type ScopeFile } from './files.js';
 
@@ -9,6 +10,7 @@ export class Watcher {
   readonly #read: () => Promise<BrainSnapshot>;
   readonly #report: (error: unknown) => void;
   readonly #native?: FSWatcher;
+  readonly #directory?: DirectoryWatcher;
   readonly #poll: NodeJS.Timeout;
   #lastDigest: string | undefined;
   #pending = false;
@@ -19,10 +21,23 @@ export class Watcher {
     this.#report = report;
     checkFile(file.path);
     try {
+      // Cover the gap between synchronous subscription and chokidar's initial scan.
       this.#native = fs.watch(file.dir, { persistent: false }, (_, name) => {
         if (name === null || name === file.name) void this.#scan();
       });
       this.#native.on('error', report);
+      this.#directory = watch(file.dir, {
+        persistent: false, depth: 0, ignoreInitial: true, followSymlinks: false,
+        ignored: path => path !== file.dir && path !== file.path,
+      }).on('error', report).once('ready', () => {
+        this.#native?.close();
+        void this.#scan();
+      }).on('all', (_, path) => {
+        if (path === file.path) void this.#scan();
+      }).on('raw', (_, name) => {
+        // Normalized change events can coalesce edits with identical size/mtime.
+        if (name === file.name || name === file.path) void this.#scan();
+      });
     } catch (error) {
       report(error);
     }
@@ -37,6 +52,7 @@ export class Watcher {
     return () => {
       if (!this.#listeners.delete(subscription) || this.#listeners.size) return;
       this.#native?.close();
+      void this.#directory?.close().catch(this.#report);
       clearInterval(this.#poll);
       onEmpty();
     };

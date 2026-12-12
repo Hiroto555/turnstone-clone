@@ -4,6 +4,7 @@ import { bodyChunks, checkStatus, parseJson, type HttpClient } from './http.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
 
 export interface GitHubOptions {
+  allowedRepositories?: () => readonly string[];
   /** Omit only for explicitly anonymous public reads. */
   token?: () => Promise<string | null>;
   fetch?: HttpClient;
@@ -42,6 +43,17 @@ export class GitHubPullRequestReader implements GitHubReader {
     this.now = options.now ?? Date.now;
   }
 
+  canRead(repository: string, method = 'GET', url = this.listUrl(repository)) {
+    if (method !== 'GET' || !RepositorySchema.safeParse(repository).success ||
+      (this.options.allowedRepositories && !this.options.allowedRepositories().includes(repository))) return false;
+    const list = this.listUrl(repository);
+    return url === list || (url.startsWith(list + '/') && /^[1-9]\d*$/.test(url.slice(list.length + 1)));
+  }
+
+  private listUrl(repository: string) {
+    return 'https://api.github.com/repos/' + repository + '/pulls';
+  }
+
   async *listOpen(repository: string, signal: AbortSignal): AsyncGenerator<PullRequest> {
     for (let page = 1; page <= 1000; page++) {
       const { data, more } = await this.page(repository, { page }, signal);
@@ -69,9 +81,11 @@ export class GitHubPullRequestReader implements GitHubReader {
     if (!RepositorySchema.safeParse(repository).success) invalid();
     const suffix = 'number' in target ? '/' + target.number
       : '?state=open&sort=created&direction=asc&per_page=100&page=' + target.page;
-    const url = 'https://api.github.com/repos/' + repository + '/pulls' + suffix;
+    const url = this.listUrl(repository) + suffix;
+    const path = url.split('?')[0]!;
     for (let attempt = 0; ; attempt++) {
       if (signal.aborted) throw new ProviderError('cancelled');
+      if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
       const remaining = this.blockedUntil - this.now();
       if (remaining > 0) throw new ProviderError('rate_limit', remaining);
       const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 20_000);
@@ -86,6 +100,7 @@ export class GitHubPullRequestReader implements GitHubReader {
           headers.Authorization = 'Bearer ' + token;
         }
         combined.throwIfAborted();
+        if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
         const response = await abortable((this.options.fetch ?? fetch)(url, {
           method: 'GET', redirect: 'error', headers, signal: combined,
         }), combined);

@@ -1,5 +1,5 @@
 import {
-  ProviderRequestSchema, type Provider, type ProviderEvent, type ProviderRequest,
+  HISTORY_LIMIT, ProviderRequestSchema, type Provider, type ProviderEvent, type ProviderRequest,
 } from '@turnstone/shared';
 
 type Message = ProviderRequest['messages'][number];
@@ -20,8 +20,7 @@ export function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-// Core can use this as its DB LIMIT. Never serialize or validate an unbounded transcript.
-export const HISTORY_LIMIT = 64;
+export { HISTORY_LIMIT };
 const maxBytes = 256 * 1024;
 
 export function portableRequest({ runId, model, messages }: ProviderRequest): ProviderRequest {

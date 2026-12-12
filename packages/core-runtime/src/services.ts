@@ -72,10 +72,13 @@ export class Services extends Catalog {
       TimestampSchema.parse(next), r.id, r.nextRunAt,
     ).changes === 1,
 
+    has: (r: Routine, pr: number): boolean =>
+      !!this.get('SELECT 1 FROM routine_items WHERE routine_id=? AND pr_number=?', r.id, pr),
+
     enqueue: (r: Routine, pr: number, prompt: string) => this.transaction(now => {
       const current = this.routine(r.id);
       if (!current.enabled || current.nextRunAt !== r.nextRunAt || current.repository !== r.repository ||
-        this.get('SELECT 1 FROM routine_items WHERE routine_id=? AND pr_number=?', r.id, pr)) return false;
+        this.routines.has(r, pr)) return false;
       const { threadId } = current;
       const input = http.startRun.input.parse({ threadId, prompt });
       const run = this.enqueue(threadId, this.thread(threadId).botId, null, input.prompt, now);

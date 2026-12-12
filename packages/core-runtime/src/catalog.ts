@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  BotSchema, DelegationSchema, MessageSchema, RunSchema, ThreadSchema, http,
+  BotSchema, DelegationSchema, HISTORY_LIMIT, MessageSchema, RunSchema, ThreadSchema, http,
   type ApiInput, type ApiOutput, type Message, type Run,
 } from '@turnstone/shared';
 import { Ledger, RuntimeError, hash, mask } from './database.js';
@@ -72,9 +72,9 @@ export class Catalog extends Ledger {
     if (run.parentRunId || this.get('SELECT 1 FROM routine_items WHERE run_id=?', run.id)) return [];
     return this.many(MessageSchema, messages + ` WHERE thread_id=?
       AND rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user')
-      AND run_id IN (SELECT run_id FROM messages WHERE thread_id=? AND role='assistant'
-        AND rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user'))
-      ORDER BY rowid`, run.threadId, run.id, run.threadId, run.id);
+      AND EXISTS (SELECT 1 FROM messages AS reply WHERE reply.run_id=messages.run_id AND reply.role='assistant'
+        AND reply.rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user'))
+      ORDER BY rowid DESC LIMIT ?`, run.threadId, run.id, run.id, HISTORY_LIMIT).reverse();
   }
 
   startRun(key: string, input: ApiInput<'startRun'>) {

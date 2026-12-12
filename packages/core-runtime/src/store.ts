@@ -32,19 +32,24 @@ export class RuntimeStore extends Services {
       error_code=?,result=? WHERE id=? AND status=? AND attempt=?`,
       status, Number(status === 'running'), now, availableAt, errorCode, result, run.id, run.status, run.attempt);
     if (!change.changes) throw new RuntimeError('conflict');
+    // An incomplete response never delivered a review. Free only that PR
+    // reservation in the failure transaction, not cancellations or denials.
+    if (!run.parentRunId && status === 'failed' && errorCode === 'invalid_response')
+      this.run('DELETE FROM routine_items WHERE run_id=?', run.id);
     if (status === 'succeeded' && !run.parentRunId) this.message(run, 'assistant', result!, now);
     this.append(run.threadId, run.id, now, { type: 'run.status', status, errorCode });
     return this.getRun(run.id);
   }
 
-  claim(owner: string): Lease | undefined {
+  claim(owner: string, runId?: string): Lease | undefined {
     return this.transaction(now => {
       const row = this.get(`SELECT id FROM runs r WHERE status='queued' AND available_at<=?
+        AND (? IS NULL OR r.id=?)
         AND (parent_run_id IS NULL OR EXISTS (
           SELECT 1 FROM delegations d JOIN runs p ON p.id=d.parent_run_id
           WHERE d.child_run_id=r.id AND d.resolved_at IS NULL AND p.status='waiting_for_child'))
         AND NOT EXISTS (SELECT 1 FROM delegations WHERE parent_run_id=r.id AND resolved_at IS NULL)
-        ORDER BY available_at,rowid LIMIT 1`, now);
+        ORDER BY available_at,rowid LIMIT 1`, now, runId ?? null, runId ?? null);
       if (!row) return;
       const run = this.transition(this.getRun(String(row.id)), 'running', now);
       const lease = LeaseSchema.parse({ runId: run.id, owner, attempt: run.attempt,
@@ -162,7 +167,11 @@ export class RuntimeStore extends Services {
         const child = this.getRun(edge.childRunId);
         this.resolve(parent, edge, now);
         if (child.status === 'succeeded') this.transition(parent, 'queued', now);
-        else this.transition(parent, 'failed', now, child.status === 'cancelled' ? 'child_cancelled' : 'child_failed');
+        else {
+          if (child.errorCode === 'invalid_response')
+            this.run('DELETE FROM routine_items WHERE run_id=?', parent.id);
+          this.transition(parent, 'failed', now, child.status === 'cancelled' ? 'child_cancelled' : 'child_failed');
+        }
       }
       return { recovered: expired.length, consumed: ready.length };
     });

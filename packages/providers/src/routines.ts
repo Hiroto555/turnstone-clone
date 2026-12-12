@@ -11,6 +11,7 @@ import { invalid, ProviderError } from './stream.js';
 export interface RoutineStore {
   due(now: number): Routine[];
   claim(routine: Routine, nextRunAt: number): boolean;
+  has?(routine: Routine, prNumber: number): boolean;
   enqueue(routine: Routine, prNumber: number, prompt: string): boolean;
   success(routine: Routine, now: number): void;
   defer(routine: Routine, retryAt: number): void;
@@ -27,7 +28,8 @@ function prompt(pr: PullRequest) {
 
 export class PullRequestScheduler implements RoutineScheduler {
   private readonly active = new Set<string>();
-  constructor(private readonly reader: GitHubReader, private readonly store: RoutineStore) {}
+  constructor(private readonly reader: GitHubReader & { canRead?(repository: string): boolean },
+    private readonly store: RoutineStore) {}
 
   async tick(now: number, signal: AbortSignal) {
     TimestampSchema.parse(now);
@@ -37,6 +39,7 @@ export class PullRequestScheduler implements RoutineScheduler {
       signal.throwIfAborted();
       const routine = RoutineSchema.parse(row);
       if (!routine.enabled || routine.nextRunAt > now || this.active.has(routine.id)) continue;
+      if (this.reader.canRead && !this.reader.canRead(routine.repository)) continue;
       const next = TimestampSchema.parse(now + routine.intervalMs);
       if (!this.store.claim(routine, next)) continue;
       routine.nextRunAt = next;
@@ -45,7 +48,12 @@ export class PullRequestScheduler implements RoutineScheduler {
         for await (const pr of this.reader.listOpen(routine.repository, signal)) {
           signal.throwIfAborted();
           if (pr.repository !== routine.repository || !PullRequestSchema.safeParse(pr).success) invalid();
-          this.store.enqueue(routine, pr.number, prompt(pr));
+          if (this.store.has?.(routine, pr.number)) continue;
+          const detail = this.store.has ? await this.reader.get(routine.repository, pr.number, signal) : pr;
+          signal.throwIfAborted();
+          if (detail.repository !== routine.repository || detail.number !== pr.number ||
+            !PullRequestSchema.safeParse(detail).success) invalid();
+          this.store.enqueue(routine, pr.number, prompt(detail));
         }
         signal.throwIfAborted();
         this.store.success(routine, now);

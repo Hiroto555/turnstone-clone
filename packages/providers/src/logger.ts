@@ -1,6 +1,6 @@
 const masked = '[REDACTED]';
 const identifiers = new Set(['operation', 'correlationId', 'runId', 'connectionId', 'status', 'code']);
-const metrics = new Set(['durationMs', 'retryAfterMs', 'attempt']);
+const metrics = new Set(['operationId', 'durationMs', 'retryAfterMs', 'attempt']);
 
 export function createLogger(write: (line: string) => void, knownSecrets: () => readonly string[] = () => []) {
   return (level: 'debug' | 'info' | 'warn' | 'error', fields: Record<string, unknown>): void => {

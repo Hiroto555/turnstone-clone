@@ -85,10 +85,15 @@ export function routineContracts(
     test('Track 1 S1: EOF with partial output cannot deliver or deduplicate an unfinished PR', async () => {
       const { io, deliver } = fixture();
       io.allowed = [repository];
+      const complete = io.provider.stream;
       io.provider.stream = async function* () { yield { type: 'delta', text: 'incomplete' }; };
       await expect(schedule(io).tick(100, new AbortController().signal)).rejects.toThrow('invalid_response');
       expect(deliver).not.toHaveBeenCalled();
       expect(io.completed.size).toBe(0);
+      io.provider.stream = complete;
+      await schedule(io).tick(60_100, new AbortController().signal);
+      expect(io.completed).toEqual(new Set([42]));
+      expect(deliver.mock.calls).toEqual([[expect.any(String), 'summary #42']]);
     });
 
     test('nuphos #5419: bounded resume, full history only via a separate paged reader', async () => {

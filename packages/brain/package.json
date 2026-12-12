@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@turnstone/shared": "workspace:*",
+    "chokidar": "4.0.3",
     "yaml": "2.9.1"
   }
 }

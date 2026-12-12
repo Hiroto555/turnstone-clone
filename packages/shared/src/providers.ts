@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { IdSchema, ProviderIdSchema, TimestampSchema } from './domain.js';
 
+export const HISTORY_LIMIT = 64;
+
 export const ProviderRequestSchema = z.strictObject({
   runId: IdSchema,
   model: z.string().min(1),
