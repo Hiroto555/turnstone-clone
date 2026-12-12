@@ -1,0 +1,89 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { expect, type Page } from '@playwright/test';
+import { addBot, button, newThread, test } from './desktop.js';
+import { card, importKey, services } from './providers.js';
+
+async function checkBoundary(page: Page) {
+  const surface = await page.evaluate(async () => {
+    const bridge = window.turnstone!;
+    const info = await bridge.getInfo();
+    const status = await bridge.status('openai');
+    const sensitive = /\b(?:sk-|ghp_)[\w-]{12,}|\bBearer\s+\S+|[0-9a-f]{64}/i;
+    const seen = new Set<unknown>();
+    function exposed(value: unknown): boolean {
+      if (typeof value === 'string') return sensitive.test(value);
+      if (!value || typeof value !== 'object' || seen.has(value)) return false;
+      seen.add(value);
+      if (value !== window && !Array.isArray(value) &&
+          ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+      return Object.values(Object.getOwnPropertyDescriptors(value)).some(d => exposed(d.value));
+    }
+    return {
+      node: ['require', 'process', 'Buffer', 'ipcRenderer', 'module', 'exports', '__dirname', '__filename',
+        'global'].filter(key => key in window),
+      methods: Object.getOwnPropertyNames(bridge).sort(),
+      leaks: exposed(window) || exposed([info, status, await bridge.health({}),
+        document.documentElement.outerHTML, JSON.stringify(localStorage), JSON.stringify(sessionStorage)]),
+      infoKeys: Object.keys(info).sort(), statusKeys: Object.keys(status).sort(),
+    };
+  });
+  expect(surface).toEqual({
+    node: [], leaks: false, infoKeys: ['core', 'version'], statusKeys: ['provider', 'status'],
+    methods: [
+      'getInfo', 'retryCore', 'status', 'signIn', 'signOut', 'listPullRequests', 'subscribe',
+      'health', 'listBots', 'createBot', 'listThreads', 'createThread', 'getThread', 'startRun',
+      'getRun', 'cancelRun', 'readBrain', 'commitBrain', 'listRoutines', 'createRoutine', 'setRoutineEnabled',
+    ].sort(),
+  });
+}
+
+test('IPC key import and Codex status expose only public metadata across reload', async ({ app, page, profile }) => {
+  const native = await services(app);
+  await checkBoundary(page);
+  await importKey(page, native, 'openai');
+  const stored = await readFile(join(profile, 'vault/openai.bin'));
+  expect(stored.length).toBeGreaterThan(0);
+  expect(stored.includes('sk-')).toBe(false);
+  const oauth = card(page, 'ChatGPT Subscription');
+  await expect(oauth).toContainText('未接続');
+  await button(page, 'ChatGPT でログイン').click();
+  await expect(oauth).toContainText('ブラウザでの認証を待っています');
+  await expect.poll(() => native.evaluate(state => state.login)).toBe('https://auth.openai.com/oauth/authorize?state=e2e');
+  await native.evaluate(state => state.finishLogin());
+  await expect(oauth).toContainText('接続済み');
+  await expect(oauth.getByRole('alert')).toHaveCount(0);
+  await checkBoundary(page);
+  await page.reload();
+  await button(page, '接続設定').click();
+  const openai = card(page, 'OpenAI API');
+  await expect(openai).toContainText('キー保存済み');
+  await expect(oauth).toContainText('接続済み');
+  await checkBoundary(page);
+  for (const provider of [oauth, openai]) {
+    await provider.getByRole('button', { name: '接続を解除' }).click();
+    await expect(provider).toContainText('未接続');
+  }
+  await expect(readFile(join(profile, 'vault/openai.bin'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('GitHub preview is read only, strips the PR body and masks key-shaped titles at IPC', async ({ app, page }) => {
+  const native = await services(app);
+  await importKey(page, native, 'github');
+  await addBot(page, 'Watcher');
+  await newThread(page);
+  await button(page, '定期実行').click();
+  await expect(page.getByText(/読み取り専用/)).toBeVisible();
+  await page.getByLabel('リポジトリ').fill('acme/demo');
+  await button(page, 'PR 一覧を取得').click();
+  const item = page.getByRole('listitem').filter({ hasText: '#42' });
+  await expect(item).toContainText('alex');
+  await expect(item).toContainText('Restore SSE [非表示]');
+  await expect(item.getByRole('button')).toHaveCount(0);
+  await expect(item.getByRole('link')).toHaveCount(0);
+  const pulls = await page.evaluate(() => window.turnstone!.listPullRequests('acme/demo'));
+  expect(pulls).toMatchObject([{ number: 42, title: 'Restore SSE [非表示]', body: '' }]);
+  expect(await native.evaluate(state => state.github)).toEqual(Array(2).fill('GET /repos/acme/demo/pulls'));
+  expect(await native.evaluate(state => state.unexpected)).toBe(0);
+  await checkBoundary(page);
+});

@@ -152,4 +152,6 @@ tombstones:
 
 ## 検証の段階
 
-現在の `pnpm test` は共通契約、実 SQLite での DDL 制約、各境界のスモーク試験を対象とする。`pnpm test:chaos`（Vitest）と `pnpm test:e2e`（Playwright）は設定のみで、テスト追加後に実行する。未実装の試験を成功扱いにしない。障害試験は一時プロファイルと実 Node 子プロセスを使い、永続化境界の同期点で停止させる。E2E は Vite のビルド結果をプレビューし、Electron でのみ検証できる IPC・権限・秘密ストアは別の実シェル試験で確認する。
+`pnpm test` で共通契約、実 SQLite の制約、各境界の単体・結合試験を実行し、`CI=true pnpm test:chaos` で障害注入試験を実行する。
+
+`pnpm build` の後に `pnpm test:e2e`（画面のない Linux では `xvfb-run -a pnpm test:e2e`）を実行する。Playwright はケースごとに一時プロファイルでビルド済み Electron を起動する。Renderer、preload、Main、Core、SQLite、Brain ファイルは実物を使い、外部 HTTP、Codex CLI、OS の鍵管理・クリップボード・確認ダイアログ・ブラウザ起動はテスト用に置き換える。実アカウントや API キーは不要。復旧試験は委任中の Core だけを強制終了し、SSE の再接続と実際のリース切れ（約 30 秒）を待つ。

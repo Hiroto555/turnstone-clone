@@ -63,7 +63,8 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [bots, setBots] = useState<Bot[]>([]);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [botId, selectBot] = useState('');
-  const [threadId, selectThread] = useState('');
+  const [selectedThreads, setSelectedThreads] = useState(new Map<string, string>());
+  const [drafts, setDrafts] = useState(new Map<string, string>());
   const [page, setPage] = useState<Page>('chat');
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -74,8 +75,17 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [expanded, expand] = useState(false);
   const bot = bots.find(item => item.id === botId) ?? bots[0];
   const owned = threads.filter(t => t.botId === bot?.id).sort((a, b) => b.createdAt - a.createdAt);
-  const selected = owned.find(t => t.id === threadId) ?? owned[0];
+  const selected = owned.find(t => t.id === selectedThreads.get(t.botId)) ?? owned[0];
   const { thread, connection } = useThread(api, selected?.id);
+
+  const selectThread = (botId: string, threadId: string) =>
+    setSelectedThreads(current => new Map(current).set(botId, threadId));
+  const setDraft = (threadId: string, text: string) => setDrafts(current => {
+    const next = new Map(current);
+    if (text) next.set(threadId, text);
+    else next.delete(threadId);
+    return next;
+  });
 
   useEffect(() => {
     if (!api) return;
@@ -115,7 +125,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   }, [api, refresh]);
 
   const canLeave = () => !document.querySelector('[data-dirty=true]') ||
-    window.confirm(page === 'chat' ? '未送信のメッセージを破棄しますか？' : '未保存の変更や競合した下書きを破棄しますか？');
+    window.confirm('未保存の変更や競合した下書きを破棄しますか？');
   const navigate = (next: Page) => {
     if (page !== next && !canLeave()) return;
     setPage(next);
@@ -124,7 +134,6 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const choose = (id: string) => {
     if (!canLeave()) return;
     selectBot(id);
-    selectThread('');
     setPage('chat');
     expand(false);
   };
@@ -135,7 +144,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     try {
       const result = await api.createThread({ botId: bot.id }, crypto.randomUUID());
       setThreads(all => [result, ...all]);
-      selectThread(result.id);
+      selectThread(result.botId, result.id);
     } catch { setError(true); }
     finally { setBusy(false); }
   };
@@ -173,7 +182,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         {bot && page !== 'settings' && <><span>/</span><b className="line">{bot.name}</b></>}
         {bot && (page === 'chat' || page === 'routines') && <div className="actions">
           {!!owned.length && <select aria-label="スレッド" value={selected?.id}
-            onChange={e => { if (canLeave()) selectThread(e.target.value); }}>
+            onChange={e => { if (canLeave()) selectThread(bot.id, e.target.value); }}>
             {owned.map(t => <option key={t.id} value={t.id}>{time(t.createdAt)} · {t.id.slice(0, 6)}</option>)}
           </select>}
           <button onClick={addThread} disabled={busy || !online}><Icon name="plus"/>新規スレッド</button>
@@ -190,7 +199,8 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         : api && page === 'brain' ? <Brain key={bot?.id} bot={bot} api={api}/>
         : api && thread && bot ? page === 'routines'
           ? <Routines thread={thread} api={api} bots={bots} openChat={() => navigate('chat')} key={thread.thread.id}/>
-          : <Chat thread={thread} api={api} bot={bot} bots={bots} key={thread.thread.id}/>
+          : <Chat thread={thread} api={api} bot={bot} bots={bots} key={thread.thread.id}
+              draft={drafts.get(thread.thread.id) ?? ''} setDraft={text => setDraft(thread.thread.id, text)}/>
         : <div className="empty">
           <span className="logo"><Icon name="stone"/></span>
           <h2>{!online ? 'ローカル Bot ワークスペース' : selected ? '会話を読み込んでいます…' :
