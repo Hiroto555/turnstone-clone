@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, type Page } from '@playwright/test';
 import { addBot, button, newThread, test } from './desktop.js';
 import { card, importKey, services } from './providers.js';
@@ -37,6 +38,34 @@ async function checkBoundary(page: Page) {
     ].sort(),
   });
 }
+
+test('one recheck reads Codex once after unlock and keeps status polling fresh', async ({ app, page, profile }) => {
+  await services(app);
+  const home = join(profile, 'codex');
+  await mkdir(home, { recursive: true });
+  const reads = () => readFile(join(home, 'account-reads'), 'utf8');
+  const oauth = card(page, 'ChatGPT Subscription');
+  await page.clock.install();
+  const owner = new DatabaseSync(join(home, '.turnstone-codex.sqlite'));
+  try {
+    owner.exec('BEGIN IMMEDIATE');
+    await button(page, '接続設定').click();
+    await expect(oauth).toContainText('利用不可');
+    await oauth.getByRole('button', { name: '再確認' }).click();
+    await expect(oauth).toContainText('利用不可');
+    await expect(reads()).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    owner.close();
+  }
+  await oauth.getByRole('button', { name: '再確認' }).click();
+  await expect(oauth).toContainText('未接続');
+  expect(await reads()).toBe('read\n');
+
+  await writeFile(join(home, 'signed-in'), '');
+  await page.clock.fastForward(60_000);
+  await expect(oauth).toContainText('接続済み');
+  expect(await reads()).toBe('read\nread\n');
+});
 
 test('locked keys are not unregistered, and rechecking after unlock needs no new import', async ({
   app, page, profile,

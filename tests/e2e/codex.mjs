@@ -2,7 +2,7 @@
 import { createInterface } from 'node:readline';
 import { stdin } from 'node:process';
 import console from 'node:console';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 
 // The real Codex adapter starts a fresh app-server in its private home for each operation.
 let pendingLogin = false;
@@ -11,6 +11,7 @@ for await (const line of createInterface({ input: stdin })) {
   if (method === 'initialized') continue;
   let result = {};
   if (method === 'account/read') {
+    appendFileSync('account-reads', 'read\n');
     if (pendingLogin) writeFileSync('signed-in', '');
     result = { account: existsSync('signed-in') ? { type: 'chatgpt' } : null };
   } else if (method === 'account/login/start') {
