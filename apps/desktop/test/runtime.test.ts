@@ -13,7 +13,7 @@ it('distinguishes literal Markdown from an unsafe redacted Brain base', async ()
   const scope = { kind: 'shared' };
   const snapshot = (markdown: string) => ({ version: 1, scope, revision: 1, digest: 'a'.repeat(64),
     entries: [{ id: 'a', markdown }], tombstones: [] });
-  const literal = snapshot('code=200 [非表示]\nExit code=0\nExit code: -1');
+  const literal = snapshot('code=200 [非表示]\nExit code=0\nExit code: -1\nHTTP status code=200. Exit code=0.');
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(literal))
     .mockResolvedValueOnce(Response.json(snapshot('?code=private'))));
   await expect(callCore(endpoint, 'readBrain', [scope])).resolves.toEqual(literal);
@@ -32,12 +32,26 @@ it('checks Brain privacy before any write and distinguishes a concurrent masked 
     .mockResolvedValueOnce(Response.json(result('password=private')));
   vi.stubGlobal('fetch', fetch);
   await expect(commit('?code=0')).rejects.toThrow('masked_brain');
+  await expect(commit('?code=0.')).rejects.toThrow('masked_brain');
+  await expect(commit('code=200.private')).rejects.toThrow('masked_brain');
   await expect(commit('Bearer private')).rejects.toThrow('masked_brain');
   expect(fetch).not.toHaveBeenCalled();
   await expect(commit('Exit code=0')).resolves.toEqual(result('Exit code=0'));
   await expect(commit('clean')).rejects.toThrow('masked_result');
   expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it.each(['HTTP status code=200.', 'Exit code=0. Next step', 'Exit code: -1。'])(
+  'allows punctuated numeric codes on save: %s', async markdown => {
+    const base = { version: 1, scope: { kind: 'shared' }, revision: 1, digest: 'c'.repeat(64),
+      entries: [], tombstones: [] };
+    const entry = { id: 'a', markdown };
+    const result = { conflicts: [], snapshot: { ...base, revision: 2, entries: [entry] } };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(result)));
+    await expect(callCore(endpoint, 'commitBrain', [{ base, changes: [{ op: 'put', entry }] }, 'id']))
+      .resolves.toEqual(result);
+  },
+);
 
 it('keeps repository DTOs valid after masking without losing short names or routine IDs', async () => {
   const routine = { id: 'watch', threadId: 't', childBotId: 'b', repository: 'acme/sk-tools',
