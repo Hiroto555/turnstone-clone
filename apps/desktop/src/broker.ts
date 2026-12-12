@@ -77,7 +77,14 @@ export function serve(child: ChildProcess, broker: Broker) {
       });
     }
     void dispatch(data, signal, value => send({ type: 'value', value }))
-      .then(() => send({ type: 'end' }), () => send({ type: 'failed' }))
+      .then(() => send({ type: 'end' }), (error: unknown) => {
+        if (data.type === 'pulls' && error instanceof Error && 'code' in error && error.code === 'rate_limit') {
+          const delay = 'retryAfterMs' in error ? error.retryAfterMs : undefined;
+          return send({ type: 'rate_limit', retryAfterMs:
+            typeof delay === 'number' && Number.isSafeInteger(delay) && delay >= 0 ? delay : 60_000 });
+        }
+        return send({ type: 'failed' });
+      })
       .catch(() => controller.abort()).finally(() => active.delete(id));
   }
   child.on('message', receive);

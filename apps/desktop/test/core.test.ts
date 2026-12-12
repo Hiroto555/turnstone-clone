@@ -78,6 +78,9 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
       yield { type: 'done', text: provider + ' answer' };
     },
     async *listOpen(repository) {
+      if (repository === 'example/limited') {
+        throw Object.assign(new Error('private'), { code: 'rate_limit', retryAfterMs: 300_000 });
+      }
       yield { repository, number: 1, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
     },
   };
@@ -115,6 +118,14 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   expect(calls[0]).toMatch(/chatgpt:.*Shared context.*Title/);
   expect(calls[1]).toContain('chatgpt answer');
   expect(calls.join()).not.toMatch(/private body|Denied turn/);
+  const now = Date.now();
+  const limited = await callCore(endpoint, 'createRoutine', [{
+    threadId, childBotId: sub.id, repository: 'example/limited', enabled: true, intervalMs: 60_000,
+  }, 'limited']);
+  await vi.waitFor(async () => {
+    const list = await callCore(endpoint, 'listRoutines', [{}]);
+    expect(list.find(item => item.id === limited.id)?.nextRunAt).toBeGreaterThanOrEqual(now + 300_000);
+  }, { timeout: 5000 });
   child.send({ type: 'stop' });
   expect(await exit).toEqual([0, null]);
   dispose();

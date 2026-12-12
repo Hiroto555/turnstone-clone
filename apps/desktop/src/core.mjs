@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path';
 import { ProviderEventSchema, PullRequestSchema } from '@turnstone/shared';
 import { startRuntime } from '../../../packages/core-runtime/dist/index.js';
 import { createBrainStore } from '../../../packages/brain/dist/index.js';
-import { PullRequestScheduler } from '../../../packages/providers/dist/index.js';
+import { ProviderError, PullRequestScheduler } from '../../../packages/providers/dist/index.js';
 
 const replies = new EventEmitter();
 async function* request(operation, signal) {
@@ -17,6 +17,10 @@ async function* request(operation, signal) {
     for await (const [response] of events) {
       signal.throwIfAborted();
       if (response.type === 'end') return;
+      if (operation.type === 'pulls' && response.type === 'rate_limit' &&
+          Number.isSafeInteger(response.retryAfterMs) && response.retryAfterMs >= 0) {
+        throw new ProviderError('rate_limit', response.retryAfterMs);
+      }
       if (response.type !== 'value') throw new Error('operation_failed');
       yield response.value;
     }
