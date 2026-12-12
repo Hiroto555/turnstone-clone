@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  BotSchema, DelegationSchema, MessageSchema, RunSchema, ThreadSchema, http,
+  BotSchema, DelegationSchema, HISTORY_BYTES, HISTORY_LIMIT, MessageSchema, RunSchema, ThreadSchema, http,
   type ApiInput, type ApiOutput, type Message, type Run,
 } from '@turnstone/shared';
 import { Ledger, RuntimeError, hash, mask } from './database.js';
@@ -68,13 +68,22 @@ export class Catalog extends Ledger {
     }), true);
   }
 
-  history(run: Run) {
+  history(run: Run, reserved = ['', run.prompt]) {
     if (run.parentRunId || this.get('SELECT 1 FROM routine_items WHERE run_id=?', run.id)) return [];
-    return this.many(MessageSchema, messages + ` WHERE thread_id=?
-      AND rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user')
-      AND run_id IN (SELECT run_id FROM messages WHERE thread_id=? AND role='assistant'
-        AND rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user'))
-      ORDER BY rowid`, run.threadId, run.id, run.threadId, run.id);
+    const turns = Math.floor((HISTORY_LIMIT - reserved.length) / 2);
+    const bytes = reserved.reduce((left, text) => left - Buffer.byteLength(text), HISTORY_BYTES);
+    if (turns <= 0 || bytes <= 0) return [];
+    // Size whole turns in SQLite before loading any message bodies into JS.
+    return this.many(MessageSchema, `WITH recent AS (
+      SELECT a.run_id, a.rowid AS completed, octet_length(a.content) + octet_length(u.content) AS size
+      FROM messages a JOIN messages u ON u.run_id=a.run_id AND u.role='user'
+      WHERE a.thread_id=? AND a.role='assistant'
+        AND a.rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user')
+      ORDER BY a.rowid DESC LIMIT ?
+    ), budget AS (
+      SELECT run_id, sum(size) OVER (ORDER BY completed DESC) AS total FROM recent
+    ) ${messages} WHERE run_id IN (SELECT run_id FROM budget WHERE total<=?) ORDER BY rowid`,
+    run.threadId, run.id, turns, bytes);
   }
 
   startRun(key: string, input: ApiInput<'startRun'>) {

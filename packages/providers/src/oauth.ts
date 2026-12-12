@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
 import { abortable } from './stream.js';
 
 export interface OAuthTokens {
@@ -140,10 +141,12 @@ export class OAuthOwner {
       throw new RefreshError('reauth_required');
     }
     if (result.status === 'not_processed') {
-      const retryAt = this.now() + result.retryAfterMs;
-      if (!Number.isSafeInteger(retryAt) || result.retryAfterMs < 0) throw new RefreshError('uncertain');
+      if (!Number.isSafeInteger(result.retryAfterMs) || result.retryAfterMs < 0) throw new RefreshError('uncertain');
+      const retryAfterMs = Math.min(MAX_RETRY_AFTER_MS, result.retryAfterMs);
+      const retryAt = this.now() + retryAfterMs;
+      if (!Number.isSafeInteger(retryAt)) throw new RefreshError('uncertain');
       await this.update(id, () => this.replace(id, fence, { generation, state: 'ready', tokens: current.tokens, retryAt }));
-      throw new RefreshError('retry_later', result.retryAfterMs);
+      throw new RefreshError('retry_later', retryAfterMs);
     }
     if (result.status !== 'ok' || !valid(result.tokens, this.now())) throw new RefreshError('uncertain');
     await this.update(id, () => this.replace(id, fence, { generation, state: 'ready', tokens: result.tokens }));

@@ -15,6 +15,55 @@ function setup() {
   return { ...data, store, second, root, db };
 }
 
+it('stops sizing old messages once the history window is full', () => {
+  let measured = 0;
+  class MeteredStore extends RuntimeStore {
+    measure() {
+      this.db.function('octet_length', text => {
+        measured++;
+        return Buffer.byteLength(String(text));
+      });
+    }
+  }
+  const store = new MeteredStore(join(profile(), 'runtime.sqlite'));
+  onTestFinished(() => store.close());
+  const { input } = seed(store);
+  for (let i = 0; i < 40; i++) {
+    store.startRun('key-' + i, input);
+    store.complete(store.claim('worker')!, 'answer');
+  }
+  const run = store.startRun('next', input);
+  store.measure();
+  expect(store.history(run)).toHaveLength(62);
+  expect(measured).toBeLessThanOrEqual(62);
+});
+
+it('resumes with recent complete turns without truncating stored messages', () => {
+  const { store, input } = setup();
+  store.complete(store.claim('worker')!, 'first');
+  for (let i = 0; i < 32; i++) {
+    store.startRun('turn-' + i, { ...input, prompt: 'question-' + i });
+    store.complete(store.claim('worker')!, 'reply-' + i);
+  }
+  const current = store.startRun('current', input);
+  const history = store.history(current);
+  expect(history).toHaveLength(62);
+  expect(history.slice(0, 2).map(m => m.content)).toEqual(['question-1', 'reply-1']);
+  expect(history.at(-1)?.content).toBe('reply-31');
+  expect(store.getThread(input.threadId).messages).toHaveLength(67);
+});
+
+it('counts prior turns in UTF-8 bytes, stopping before an oversized pair', () => {
+  const { store, input } = setup();
+  store.complete(store.claim('worker')!, 'older');
+  store.startRun('large', input);
+  store.complete(store.claim('worker')!, '大'.repeat(90_000));
+  store.startRun('short', input);
+  store.complete(store.claim('worker')!, 'newer');
+  const current = store.startRun('current', input);
+  expect(store.history(current).map(m => m.content.slice(0, 16))).toEqual([input.prompt, 'newer']);
+});
+
 it('refuses newer or nonempty unversioned DBs without migrating them', () => {
   const dir = profile();
   const db = database(dir);

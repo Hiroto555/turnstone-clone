@@ -1,5 +1,5 @@
 import {
-  PullRequestSchema, RoutineSchema, TimestampSchema,
+  MAX_RETRY_AFTER_MS, PullRequestSchema, RoutineSchema, TimestampSchema,
   type GitHubReader, type PullRequest, type Routine, type RoutineScheduler,
 } from '@turnstone/shared';
 import { invalid, ProviderError } from './stream.js';
@@ -27,10 +27,12 @@ function prompt(pr: PullRequest) {
 
 export class PullRequestScheduler implements RoutineScheduler {
   private readonly active = new Set<string>();
-  constructor(private readonly reader: GitHubReader, private readonly store: RoutineStore) {}
+  constructor(private readonly reader: GitHubReader, private readonly store: RoutineStore,
+    private readonly clock = () => performance.now()) {}
 
   async tick(now: number, signal: AbortSignal) {
     TimestampSchema.parse(now);
+    const started = this.clock();
     signal.throwIfAborted();
     let failure: ProviderError | undefined;
     for (const row of this.store.due(now)) {
@@ -53,7 +55,9 @@ export class PullRequestScheduler implements RoutineScheduler {
         signal.throwIfAborted();
         const error = cause instanceof ProviderError ? cause : new ProviderError('unavailable');
         if (error.code === 'rate_limit') {
-          const retryAt = Math.max(next, now + (error.retryAfterMs ?? 60_000));
+          const elapsed = Math.ceil(this.clock() - started);
+          const wait = Math.min(MAX_RETRY_AFTER_MS, error.retryAfterMs ?? 60_000);
+          const retryAt = Math.max(next, now + elapsed + wait);
           this.store.defer(routine, TimestampSchema.parse(retryAt));
         }
         failure ??= error;

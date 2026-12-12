@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { createBrainStore } from '../src/index.js';
@@ -37,6 +38,20 @@ it.each(['before', 'after'] as const)('recovers SIGKILL %s Markdown rename and r
   await restarted.acknowledge(shared, 'key');
   await restarted.acknowledge(shared, 'key');
   expect((await restarted.commit(input, 'key')).snapshot).toEqual(edited.snapshot);
+});
+
+it('reclaims only its own interrupted writes on the next read', async () => {
+  const { root, seed, path } = await fixture();
+  const base = await seed(put('a'));
+  const dir = dirname(path);
+  const temps = async () => (await readdir(dir)).filter(name => name.endsWith('.tmp')).sort();
+  const editor = join(dir, '.editor.tmp');
+  await writeFile(editor, 'draft');
+  crash(root, 'before');
+  expect(await temps()).toHaveLength(2);
+  expect(await createBrainStore(root).read(shared)).toEqual(base);
+  expect(await temps()).toEqual(['.editor.tmp']);
+  expect(await readFile(editor, 'utf8')).toBe('draft');
 });
 
 it('never overwrites a third version during ambiguous crash recovery', async () => {

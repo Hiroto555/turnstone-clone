@@ -1,3 +1,4 @@
+import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
 import { abortable, invalid, ProviderError } from './stream.js';
 
 export type HttpClient = (url: string, init: RequestInit) => Promise<Response>;
@@ -12,9 +13,8 @@ export function checkStatus(response: Response, now = Date.now()): void {
     const wait = retry && /^\d+(\.\d+)?$/.test(retry)
       ? Math.ceil(Number(retry) * 1000) : Date.parse(retry ?? '') - now;
     const reset = exhausted ? Number(headers.get('x-ratelimit-reset')) * 1000 - now : 0;
-    const delay = Math.max(0, Number.isSafeInteger(wait) ? wait : 0,
-      Number.isSafeInteger(reset) ? reset : 0);
-    throw new ProviderError('rate_limit', delay || 60_000);
+    const delay = Math.max(0, wait || 0, reset || 0);
+    throw new ProviderError('rate_limit', Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delay) || 60_000));
   }
   if (status === 401 || status === 403) throw new ProviderError('auth_required');
   if (status === 408 || status === 504) throw new ProviderError('timeout');

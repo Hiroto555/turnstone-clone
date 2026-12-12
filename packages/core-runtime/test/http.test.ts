@@ -118,6 +118,27 @@ it('survives reconnect after an incomplete frame without advancing the applied c
   await resumed.reader.cancel();
 });
 
+it('finishes an accepted Brain write before closing the SQLite ledger', async () => {
+  const base: BrainSnapshot = { scope: { kind: 'shared' }, version: 1, digest: 'a'.repeat(64),
+    revision: 0, entries: [], tombstones: [] };
+  const entry = { id: 'fact', markdown: 'ok' };
+  const snapshot = { ...base, digest: 'b'.repeat(64), revision: 1, entries: [entry] };
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const commit = vi.fn(async () => { await pending; return { snapshot, conflicts: [] }; });
+  const acknowledge = vi.fn(async () => {});
+  const { call, close } = await serve({ brain: { read: async () => base, commit, acknowledge, watch: () => () => {} } });
+  await call('readBrain', base.scope);
+  const response = call('commitBrain', { base, changes: [{ op: 'put', entry }] }, 'brain').catch(() => {});
+  await expect.poll(() => commit.mock.calls.length).toBe(1);
+  const closing = close();
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  await closing;
+  expect(acknowledge).toHaveBeenCalledExactlyOnceWith(base.scope, 'brain');
+  await response;
+});
+
 it('journals Brain keys, verifies read bases and acknowledges after durable response storage', async () => {
   const base: BrainSnapshot = { scope: { kind: 'shared' }, version: 1, digest: 'a'.repeat(64),
     revision: 0, entries: [], tombstones: [] };
