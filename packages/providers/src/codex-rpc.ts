@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { reap } from './process-group.js';
 import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
 import { lines, MAX_FRAME_BYTES, parseJson } from './http.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
@@ -44,24 +44,6 @@ function launch(home: string, executable: string) {
   ];
   return spawn(executable, ['app-server', ...config.flatMap(option => ['-c', option])], {
     cwd: home, env, detached: process.platform !== 'win32', windowsHide: true,
-  });
-}
-
-function signalOwner(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals | 0) {
-  if (!child.pid) return false;
-  try {
-    if (process.platform !== 'win32') return process.kill(-child.pid, signal);
-    return child.exitCode === null && !child.signalCode && child.kill(signal);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    throw new ProviderError('unavailable');
-  }
-}
-
-function grace(closed: Promise<void>, ms: number) {
-  return new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => resolve(false), ms);
-    void closed.then(() => { clearTimeout(timer); resolve(true); });
   });
 }
 
@@ -143,18 +125,7 @@ export class CodexRpc {
     this.child.stdin.end();
     this.child.stdout.destroy();
     this.child.stderr.destroy();
-    await grace(this.closed, 150);
-    if (signalOwner(this.child, 'SIGTERM')) {
-      await grace(this.closed, 300);
-      signalOwner(this.child, 'SIGKILL');
-    }
-    // A wrapper may exit before its process group. Never release an unconfirmed profile.
-    const deadline = performance.now() + 1_000;
-    if (!await grace(this.closed, 1_000)) throw new ProviderError('timeout');
-    while (signalOwner(this.child, 0)) {
-      if (performance.now() >= deadline) throw new ProviderError('timeout');
-      await delay(10);
-    }
+    await reap(this.child, this.closed);
     this.unlock();
   }
 
