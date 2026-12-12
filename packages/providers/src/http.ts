@@ -42,21 +42,27 @@ export async function* bodyChunks(response: Response, signal: AbortSignal) {
   }
 }
 
-// Both stdio JSONL and SSE use newline framing. Do not flush a truncated last record.
+export const MAX_FRAME_BYTES = 4_000_000;
+
+// Bound the wire bytes before decoding. LF cannot occur inside a UTF-8 sequence.
 export async function* lines(chunks: AsyncIterable<Uint8Array>) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
+  let bytes = 0;
   for await (const chunk of chunks) {
-    let decoded;
-    try { decoded = decoder.decode(chunk, { stream: true }); } catch { invalid(); }
-    const parts = decoded.split('\n');
-    for (const [index, part] of parts.entries()) {
-      pending += part;
-      if (pending.length > 4_000_000) invalid();
-      if (index === parts.length - 1) break;
-      yield pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+    for (let start = 0; start < chunk.length;) {
+      const lf = chunk.indexOf(10, start);
+      bytes += (lf < 0 ? chunk.length : lf) - start;
+      if (bytes > MAX_FRAME_BYTES) invalid();
+      const end = lf < 0 ? chunk.length : lf + 1;
+      try { pending += decoder.decode(chunk.subarray(start, end), { stream: true }); } catch { invalid(); }
+      if (lf < 0) break;
+      yield pending.slice(0, pending.endsWith('\r\n') ? -2 : -1);
       pending = '';
+      bytes = 0;
+      start = end;
     }
   }
+  // Neither protocol allows EOF in place of a terminal event, even at a character boundary.
   invalid();
 }

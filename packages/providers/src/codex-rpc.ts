@@ -2,7 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { lines, parseJson } from './http.js';
+import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
+import { lines, MAX_FRAME_BYTES, parseJson } from './http.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
 
 export interface CodexOptions {
@@ -66,19 +67,41 @@ function grace(closed: Promise<void>, ms: number) {
 
 type Json = Record<string, unknown>;
 
+// Turn errors carry codexErrorInfo directly; JSON-RPC errors put it in data.
+// Never infer a quota wait from an outer compaction error's message.
+export function codexFailure(error: unknown): ProviderError {
+  const outer = object(error);
+  const data = outer.data == null ? outer : object(outer.data);
+  const info = data.codexErrorInfo ?? outer.codexErrorInfo ?? data.code ?? outer.code;
+  if (info === 'unauthorized') return new ProviderError('auth_required');
+  const tagged = typeof info === 'object' && info !== null ? object(info) : undefined;
+  const quota = tagged?.rateLimitExceeded ?? tagged?.usageLimitExceeded;
+  if (info === 'rateLimitExceeded' || info === 'usageLimitExceeded' || quota != null) {
+    const wait = quota != null ? object(quota).retryAfterMs : data.retryAfterMs ?? outer.retryAfterMs;
+    const delay = typeof wait === 'number' && Number.isSafeInteger(wait) && wait >= 0
+      ? Math.min(wait, MAX_RETRY_AFTER_MS) : undefined;
+    return new ProviderError('rate_limit', delay);
+  }
+  if (info === 'contextWindowExceeded' || info === 'inputTooLarge' || outer.code === -32602)
+    return new ProviderError('invalid_response');
+  return new ProviderError('unavailable');
+}
+
 export class CodexRpc {
   private readonly closed: Promise<void>;
   private readonly stdout: AsyncGenerator<string>;
   private sequence = 0;
   private closing?: Promise<void>;
   private readonly early: Json[] = [];
-  private queuedChars = 0;
+  private queuedBytes = 0;
 
   private constructor(private child: ChildProcessWithoutNullStreams, private signal: AbortSignal,
     private unlock: () => void) {
     this.closed = new Promise(resolve => child.once('close', () => resolve()));
-    child.once('error', () => child.stdout.destroy(new ProviderError('unavailable')));
-    child.stdin.on('error', () => child.stdout.destroy(new ProviderError('unavailable')));
+    const fail = () => child.stdout.destroy(new ProviderError('unavailable'));
+    child.once('error', fail);
+    child.stdin.on('error', fail);
+    child.stderr.on('error', fail);
     child.stderr.resume();
     this.stdout = lines(child.stdout);
     signal.addEventListener('abort', this.interrupt, { once: true });
@@ -150,22 +173,22 @@ export class CodexRpc {
       // No approval, filesystem, shell, or tool callbacks on this channel.
       throw new ProviderError('unavailable');
     }
-    return { message, length: frame.value.length };
+    return { message, line: frame.value };
   }
 
   async call(method: string, params: Json): Promise<Json> {
     const id = ++this.sequence;
     this.send({ id, method, params });
     for (;;) {
-      const { message, length } = await this.read();
+      const { message, line } = await this.read();
       if (message.id === id) {
-        if (message.error) throw new ProviderError('unavailable');
+        if (message.error) throw codexFailure(message.error);
         return object(message.result);
       }
       if ('id' in message) invalid();
       if (method === 'turn/start' || method === 'account/login/start') {
-        this.queuedChars += length;
-        if (this.early.length >= 128 || this.queuedChars > 4_000_000) invalid();
+        this.queuedBytes += Buffer.byteLength(line);
+        if (this.early.length >= 128 || this.queuedBytes > MAX_FRAME_BYTES) invalid();
         this.early.push(message);
       }
     }

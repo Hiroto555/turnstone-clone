@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import {
-  MAX_RETRY_AFTER_MS, ProviderEventSchema, ProviderRequestSchema, type Lease, type Provider, type ProviderEvent,
+  ProviderEventSchema, ProviderRequestSchema, type Lease, type Provider, type ProviderEvent,
   type ProviderRequest, type RoutineScheduler, type Run, type RuntimeEvent,
 } from '@turnstone/shared';
 import { ApprovalGate, type Approver } from './approval.js';
@@ -220,15 +220,21 @@ export class Worker {
     const deadline = setTimeout(timeout, this.options.requestTimeoutMs ?? 600_000);
     const idle = setTimeout(timeout, this.options.idleTimeoutMs ?? 120_000);
     const stopped = new Promise<undefined>(resolve => signal.addEventListener('abort', () => resolve(undefined), { once: true }));
+    let outputStarted = false;
+    const progress = (text: string) => {
+      outputStarted = true;
+      if (text) idle.refresh();
+    };
     try {
-      const terminal = await Promise.race([stopped, this.execute(lease, signal, () => idle.refresh())]);
+      const terminal = await Promise.race([stopped, this.execute(lease, signal, progress)]);
       signal.throwIfAborted();
       if (!terminal) return; // The delegation transaction released this attempt.
       if (terminal.type === 'done') {
         await this.write(() => this.store.complete(lease, terminal.text), signal);
-      } else if (['rate_limit', 'unavailable', 'timeout'].includes(terminal.code) && lease.attempt < 3) {
+      } else if (!outputStarted && lease.attempt < 3 && ['rate_limit', 'unavailable', 'timeout'].includes(terminal.code)) {
         const backoff = (0.5 + Math.random()) * 500 * 2 ** (lease.attempt - 1);
-        const delay = Math.max(Math.ceil(backoff), Math.min(MAX_RETRY_AFTER_MS, terminal.retryAfterMs ?? 0));
+        const delay = terminal.code === 'rate_limit' && terminal.retryAfterMs
+          ? terminal.retryAfterMs : Math.ceil(backoff);
         await this.write(() => this.store.retry(lease, delay), signal);
       } else {
         await this.write(() => this.store.fail(lease, terminal.code), signal);
@@ -238,7 +244,8 @@ export class Worker {
       if (error instanceof WriterBusy) throw error;
       if (signal.aborted) {
         if (signal.reason === 'timeout') await this.write(() => this.store.fail(lease, 'timeout'));
-        if (signal.reason === 'shutdown') await this.write(() => this.store.retry(lease));
+        if (signal.reason === 'shutdown') await this.write(() =>
+          outputStarted ? this.store.fail(lease, 'cancelled') : this.store.retry(lease));
         return;
       }
       if ((error as NodeJS.ErrnoException)?.code === 'ERR_SQLITE_ERROR') throw error;
@@ -253,7 +260,7 @@ export class Worker {
     }
   }
 
-  private async execute(lease: Lease, signal: AbortSignal, progress: () => void): Promise<Terminal | undefined> {
+  private async execute(lease: Lease, signal: AbortSignal, progress: (text: string) => void): Promise<Terminal | undefined> {
     const run = this.store.check(lease);
     const bot = this.store.bot(run.botId);
     const children = this.store.children(run.id);
@@ -310,11 +317,13 @@ export class Worker {
       const event = ProviderEventSchema.parse(raw);
       if (terminal) throw new Error('after_terminal');
       if (event.type === 'delta') {
+        // Mark the attempt before redaction can hold a prefix or a write can suspend.
+        progress(event.text);
         length += event.text.length;
         if (length > 1_048_576) throw new Error('oversized_response');
         const text = buffer.push(event.text);
-        if (text) await this.write(() => this.store.delta(lease, text), signal);
-        if (event.text) progress();
+        // Keep the first delta as recovery evidence even if its entire text is withheld.
+        if (text || chunks === 1) await this.write(() => this.store.delta(lease, text), signal);
       } else {
         if (event.type === 'done' && event.text.length > 1_048_576) throw new Error('oversized_response');
         terminal = event;

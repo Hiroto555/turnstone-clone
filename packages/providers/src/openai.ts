@@ -1,16 +1,20 @@
 import type { ProviderRequest } from '@turnstone/shared';
-import { bodyChunks, checkStatus, lines, parseJson, type HttpClient } from './http.js';
+import { bodyChunks, checkStatus, lines, MAX_FRAME_BYTES, parseJson, type HttpClient } from './http.js';
 import { abortable, invalid, object, ProviderError, StreamingProvider } from './stream.js';
 
 async function* events(body: AsyncIterable<Uint8Array>) {
   let data = '';
+  let bytes = 0;
   for await (const line of lines(body)) {
     if (!line && data) {
       yield object(parseJson(data));
       data = '';
+      bytes = 0;
     } else if (line.startsWith('data:')) {
-      data += line.slice(5) + '\n';
-      if (data.length > 4_000_000) invalid();
+      const part = line.slice(5) + '\n';
+      bytes += Buffer.byteLength(part);
+      if (bytes > MAX_FRAME_BYTES) invalid();
+      data += part;
     }
   }
 }
