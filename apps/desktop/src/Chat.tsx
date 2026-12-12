@@ -5,8 +5,9 @@ import type { Conversation } from './thread.js';
 import { Approval, Avatar, Badge, Icon, time } from './elements.js';
 import { demoBots, demoPrompt } from './parallelDemo.js';
 
-export function Tree({ thread, bots, cancel, revise }: {
+export function Tree({ thread, bots, cancel, revise, createChildDraft }: {
   thread: Conversation; bots: Bot[]; cancel: (id: string) => void; revise?: (prompt: string) => void;
+  createChildDraft?: ((run: Run) => void) | undefined;
 }) {
   const steps = new Map(thread.delegations.map(step => [step.childRunId, step]));
   const roots: Run[] = [];
@@ -37,7 +38,9 @@ export function Tree({ thread, bots, cancel, revise }: {
         <span title="quarantined" className="badge failed">隔離済み</span>
         <p>この実行中に Core が繰り返し異常終了したため、自動再試行を停止しました。
           他の実行は続行できます。再試行する場合は、内容を見直して新しい依頼として送信してください。</p>
-        {revise && <button className="small revise" onClick={() => revise(run.prompt)}>見直して再送信</button>}
+        {run.parentRunId && <p>この子 Bot の新規スレッドに下書きを作成します。</p>}
+        {revise && <button className="small revise" disabled={!!run.parentRunId && !createChildDraft}
+          onClick={() => run.parentRunId ? createChildDraft?.(run) : revise(run.prompt)}>見直して再送信</button>}
       </> : <>
         <Badge status={run.status}/>
         {run.errorCode && <small>{run.errorCode === 'auth_required' ?
@@ -61,9 +64,10 @@ export function Tree({ thread, bots, cancel, revise }: {
   </aside>;
 }
 
-export function Chat({ api, thread, bot, bots, draft, setDraft }: {
+export function Chat({ api, thread, bot, bots, draft, setDraft, createChildDraft }: {
   api: WorkspaceBridge; thread: Conversation; bot: Bot; bots: Bot[];
   draft: string; setDraft(text: string): void;
+  createChildDraft?: ((run: Run) => void) | undefined;
 }) {
   const [review, setReview] = useState<'draft' | 'demo'>();
   const delegates = demoBots(bot.id, bots);
@@ -124,7 +128,7 @@ export function Chat({ api, thread, bot, bots, draft, setDraft }: {
           if (review === 'draft') setDraft('');
         }}/>}
     </section>
-    <Tree thread={thread} bots={bots} revise={prompt => {
+    <Tree thread={thread} bots={bots} createChildDraft={createChildDraft} revise={prompt => {
       if (draft && draft !== prompt && !window.confirm('編集中の下書きを隔離された依頼で置き換えますか？')) return;
       setDraft(prompt);
       composer.current?.focus();

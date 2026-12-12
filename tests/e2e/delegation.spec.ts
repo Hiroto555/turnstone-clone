@@ -1,4 +1,7 @@
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { expect, type Page } from '@playwright/test';
+import { RuntimeStore } from '@turnstone/core-runtime';
 import { addBot, answers, approve, button, message, newThread, send, test } from './desktop.js';
 import { decide, importKey, services } from './providers.js';
 
@@ -62,6 +65,40 @@ test('stopping a sibling closes the group without publishing an answer', async (
   await expect(parent.getByText('canceled')).toHaveCount(2);
   await expect(answers(page)).toHaveCount(0);
   expect((await snapshot()).runs.map(run => run.status)).toEqual(['failed', 'cancelled', 'cancelled']);
+});
+
+const childQuarantine = test.extend({
+  profile: async ({ profile }, use) => {
+    await mkdir(join(profile, 'runtime'));
+    const store = new RuntimeStore(join(profile, 'runtime/runtime.sqlite'));
+    try {
+      const mock = { provider: 'mock', model: 'mock', instructions: '' } as const;
+      const parent = store.createBot('parent', { ...mock, name: 'Parent' });
+      const child = store.createBot('child', { ...mock, name: 'Child' });
+      const thread = store.createThread('thread', { botId: parent.id });
+      store.startRun('root', { threadId: thread.id, prompt: 'Parent task' });
+      store.delegate(store.claim('parent')!, { stepKey: 'review', childBotId: child.id, prompt: 'Child task' });
+      store.fail(store.claim('child')!, 'poison_pill_quarantined');
+      store.reconcile();
+    } finally {
+      store.close();
+    }
+    await use(profile);
+  },
+});
+
+childQuarantine('a quarantined child opens its own draft, never a request to the parent', async ({ page }) => {
+  await message(page).fill('Keep the parent draft');
+  await button(page, '見直して再送信').click();
+  await expect(button(page, 'Child')).toHaveAttribute('aria-pressed', 'true');
+  await expect(message(page)).toHaveValue('Child task');
+  await expect(page.getByRole('article')).toHaveCount(0);
+  await send(page, 'Revised child task');
+  await expect(answers(page)).toHaveText(['Revised child task']);
+  await button(page, 'Parent').click();
+  await expect(message(page)).toHaveValue('Keep the parent draft');
+  await expect(page.getByText('隔離済み')).toBeVisible();
+  await expect(answers(page)).toHaveCount(0);
 });
 
 test('three crashed attempts quarantine the run until a revised request is approved', async ({ app, page }) => {

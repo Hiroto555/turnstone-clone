@@ -1,4 +1,4 @@
-import type { Bot, ProviderId, Thread } from '@turnstone/shared';
+import type { Bot, ProviderId, Run, Thread } from '@turnstone/shared';
 import { useEffect, useState } from 'react';
 import type { WorkspaceBridge } from './bridge.js';
 import { Brain } from './Brain.js';
@@ -137,17 +137,22 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     setPage('chat');
     expand(false);
   };
-  const addThread = async () => {
-    if (!bot || !api || !canLeave()) return;
+  const createThread = async (source?: Run) => {
+    if (!bot || !api || busy || !canLeave()) return;
     setBusy(true);
     setError(false);
     try {
-      const result = await api.createThread({ botId: bot.id }, crypto.randomUUID());
+      const result = await api.createThread({ botId: source?.botId ?? bot.id }, crypto.randomUUID());
       setThreads(all => [result, ...all]);
       selectThread(result.botId, result.id);
+      if (source) {
+        setDraft(result.id, source.prompt);
+        selectBot(current => current === botId ? result.botId : current);
+      }
     } catch { setError(true); }
     finally { setBusy(false); }
   };
+  const addThread = () => createThread();
   const status = !api || online === false ? 'offline' : !online ? 'connecting' : selected ? connection : 'live';
   const statusText = { offline: '未接続', live: '接続済み', connecting: '接続中', reconnecting: '再接続中' };
   const retry = () => {
@@ -200,6 +205,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         : api && thread && bot ? page === 'routines'
           ? <Routines thread={thread} api={api} bots={bots} openChat={() => navigate('chat')} key={thread.thread.id}/>
           : <Chat thread={thread} api={api} bot={bot} bots={bots} key={thread.thread.id}
+              createChildDraft={busy || !online ? undefined : createThread}
               draft={drafts.get(thread.thread.id) ?? ''} setDraft={text => setDraft(thread.thread.id, text)}/>
         : <div className="empty">
           <span className="logo"><Icon name="stone"/></span>
