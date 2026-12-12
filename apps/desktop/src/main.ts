@@ -51,7 +51,10 @@ function startup() {
     stream: auth.stream.bind(auth),
     listPullRequests: auth.listPullRequests.bind(auth),
     async approve({ provider, runId, attempt }, signal) {
-      if (!window || window.isDestroyed() || signal.aborted) return false;
+      if (!window && !stopping && !signal.aborted && process.platform === 'darwin') {
+        await openWindow(disconnect);
+      }
+      if (stopping || !window || window.isDestroyed() || signal.aborted) return false;
       const result = await dialog.showMessageBox(window, {
         signal, type: 'question', buttons: ['拒否', 'この 1 回だけ許可'], defaultId: 0, cancelId: 0,
         message: (provider === 'openai' ? 'OpenAI API' : 'ChatGPT') + ' に送信しますか？',
