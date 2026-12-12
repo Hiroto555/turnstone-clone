@@ -94,6 +94,8 @@ export const MessageSchema = z.strictObject({
   runId: IdSchema,
   threadId: IdSchema,
   role: z.enum(['user', 'assistant']),
+  // The initiator of the turn, not the role used by the model protocol.
+  origin: z.enum(['manual', 'routine', 'unknown']).optional(),
   content: z.string(),
   createdAt: TimestampSchema,
 });

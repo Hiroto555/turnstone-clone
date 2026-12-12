@@ -16,6 +16,61 @@ function setup() {
   return { ...data, store, second, root, db };
 }
 
+it('keeps the initiator after a failed review releases its reservation and after restart', () => {
+  const path = join(profile(), 'runtime.sqlite');
+  const store = new RuntimeStore(path);
+  const { threadId, child, input } = seed(store);
+  const watch = store.createRoutine('watch', {
+    threadId, childBotId: child.id, repository: 'owner/repo', intervalMs: 60_000, enabled: true,
+  });
+  const routine = store.routines.claim(store.routines.due(watch.nextRunAt)[0]!, watch.nextRunAt + watch.intervalMs);
+  if (!routine) throw new Error('claim failed');
+  const manual = store.startRun('manual', input);
+  store.complete(store.claim('writer', manual.id)!, 'manual answer');
+  expect(store.routines.enqueue(routine, 1, input.prompt)).toBe(true);
+  store.fail(store.claim('writer')!, 'invalid_response');
+  expect(store.routines.has(routine, 1)).toBe(false);
+  expect(store.routines.enqueue(routine, 1, input.prompt)).toBe(true);
+  store.complete(store.claim('writer')!, '大'.repeat(90_000));
+  const followUp = store.startRun('follow-up', input);
+  const saved = store.getThread(threadId).messages;
+  expect(saved.map(m => m.origin)).toEqual(['manual', 'manual', 'routine', 'routine', 'routine', 'manual']);
+  expect(store.history(followUp)).toEqual(saved.slice(0, 2));
+  store.close();
+  const reopened = new RuntimeStore(path);
+  onTestFinished(() => reopened.close());
+  expect(reopened.getThread(threadId).messages).toEqual(saved);
+  expect(reopened.events(threadId).flatMap(event => event.type === 'message.created' ? [event.message] : []))
+    .toEqual(saved);
+});
+
+it('projects legacy initiators from positive evidence only without rewriting event payloads', () => {
+  const { parent, child, threadId, store, db } = setup();
+  const routine = store.createRoutine('watch', {
+    threadId, childBotId: child.id, repository: 'owner/repo', intervalMs: 60_000, enabled: true,
+  });
+  const cursor = store.getThread(threadId).cursor;
+  const content = 'Summarize only this pull request.';
+  for (const id of ['one', 'two', 'three']) {
+    db.prepare(`INSERT INTO runs(id,thread_id,bot_id,prompt,status,available_at,created_at,updated_at)
+      VALUES (?,?,?,?,'queued',1,1,1)`).run(id, threadId, parent.id, content);
+    const message = { id, threadId, runId: id, role: 'user', content, createdAt: 1 };
+    db.prepare("INSERT INTO messages VALUES (?,?,?,'user',?,1)").run(id, threadId, id, content);
+    db.prepare("INSERT INTO events(thread_id,run_id,type,payload,created_at) VALUES (?,?,'message.created',?,1)")
+      .run(threadId, id, JSON.stringify({ message }));
+  }
+  db.prepare('INSERT INTO routine_items VALUES (?,42,?)').run(routine.id, 'one');
+  db.prepare("INSERT INTO idempotency_keys VALUES ('startRun','legacy','hash',?,1)")
+    .run(JSON.stringify(store.getRun('two')));
+  const messages = store.getThread(threadId).messages.slice(-3);
+  expect(messages.map(m => m.origin)).toEqual(['routine', 'manual', 'unknown']);
+  expect(store.events(threadId, cursor).flatMap(e => e.type === 'message.created' ? [e.message] : []))
+    .toEqual(messages);
+  const payloads = db.prepare('SELECT payload FROM events WHERE id>?').all(cursor);
+  expect(payloads).toHaveLength(3);
+  expect(JSON.stringify(payloads)).not.toContain('origin');
+});
+
 it('rejects stale due rows and late results even when both scans have identical timestamps', () => {
   class Frozen extends RuntimeStore {
     protected override now() { return 1000; }

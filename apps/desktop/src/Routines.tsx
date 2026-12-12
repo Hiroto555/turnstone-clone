@@ -2,7 +2,7 @@ import type { Bot, PullRequest, Routine } from '@turnstone/shared';
 import { useEffect, useState } from 'react';
 import type { WorkspaceBridge } from './bridge.js';
 import type { Conversation } from './thread.js';
-import { Approval, time } from './elements.js';
+import { Approval, originLabel, time } from './elements.js';
 
 interface Request {
   title: string;
@@ -118,7 +118,8 @@ export function Routines({ api, thread, bots, openChat }: {
     </div>
     <h3>スレッドの配信履歴</h3>
     <ul className="items">{deliveries.length ? deliveries.toReversed().map(message =>
-      <li key={message.id}><small>{time(message.createdAt)}</small><div>{message.content}</div></li>)
+      <li key={message.id}><small>{originLabel(message.origin)} · {time(message.createdAt)}</small>
+        <div>{message.content}</div></li>)
       : <li>まだ配信はありません。</li>}</ul>
     {request && <Approval {...request} close={() => setRequest(undefined)}/>}
   </div></section>;

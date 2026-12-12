@@ -27,6 +27,21 @@ const final: RuntimeEvent = {
 };
 const api = {} as WorkspaceBridge;
 
+it.each([
+  ['manual', 'あなた', 'user'], ['routine', '定期巡回', 'notice'],
+  ['unknown', '送信元不明', 'notice'], [undefined, '送信元不明', 'notice'],
+] as const)('attributes identical prompts from %s on the first event and in history', (origin, label, style) => {
+  const message = { ...final.message, role: 'user' as const, content: 'identical prompt', origin };
+  const show = (state: Conversation) => render(
+    <Chat api={api} thread={state} bot={parent} bots={bots} draft="" setDraft={vi.fn()}/>);
+  const live = show(updateThread(thread, { ...final, message }));
+  expect(live).toEqual(show({ ...thread, messages: [message] }));
+  expect(live).toContain(`<article class="${style}"><strong>${label}</strong>`);
+  expect(live).toContain('identical prompt');
+  if (origin !== 'manual') expect(live).not.toContain('あなた');
+  if (origin === 'routine') expect(live).toContain('<details><summary>自動生成された指示を表示</summary>');
+});
+
 it('resumes with gaps, isolates thread and attempt, replaces the preview with one durable answer', () => {
   let state = updateThread(thread, delta);
   expect(updateThread(state, delta)).toBe(state);

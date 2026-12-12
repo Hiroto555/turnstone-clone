@@ -2,7 +2,7 @@ import type { Bot, Run } from '@turnstone/shared';
 import { useEffect, useRef, useState } from 'react';
 import type { WorkspaceBridge } from './bridge.js';
 import type { Conversation } from './thread.js';
-import { Approval, Avatar, Badge, Icon, time } from './elements.js';
+import { Approval, Avatar, Badge, Icon, originLabel, time } from './elements.js';
 import { demoBots, demoPrompt } from './parallelDemo.js';
 
 export function Tree({ thread, bots, cancel, revise, createChildDraft }: {
@@ -10,6 +10,7 @@ export function Tree({ thread, bots, cancel, revise, createChildDraft }: {
   createChildDraft?: ((run: Run) => void) | undefined;
 }) {
   const steps = new Map(thread.delegations.map(step => [step.childRunId, step]));
+  const origins = new Map(thread.messages.filter(m => m.role === 'user').map(m => [m.runId, m.origin]));
   const roots: Run[] = [];
   const children = new Map<string, Map<number, Run[]>>();
   for (const run of thread.runs) {
@@ -32,7 +33,9 @@ export function Tree({ thread, bots, cancel, revise, createChildDraft }: {
         {['queued', 'running', 'waiting_for_child'].includes(run.status) &&
           <button className="small" onClick={() => cancel(run.id)}>停止</button>}
       </div>
-      <p className="line" title={run.prompt}>{step?.stepKey ?? run.prompt}</p>
+      {origins.get(run.id) === 'routine'
+        ? <details><summary>定期巡回</summary><p>{run.prompt}</p></details>
+        : <p className="line" title={run.prompt}>{step?.stepKey ?? run.prompt}</p>}
       <small className="run-id" title={run.id}>実行 {run.id.slice(0, 8)}</small>
       {run.status === 'failed' && run.errorCode === 'poison_pill_quarantined' ? <>
         <span title="quarantined" className="badge failed">隔離済み</span>
@@ -89,11 +92,17 @@ export function Chat({ api, thread, bot, bots, draft, setDraft, createChildDraft
           <Avatar bot={bot}/><h2>{bot.name} に依頼する</h2>
           <p>{bot.instructions || '新しいスレッドです。最初の依頼を入力してください。'}</p>
         </div>}
-        {thread.messages.map(message => <article className={message.role} key={message.id}>
-          <strong>{message.role === 'user' ? 'あなた' : bot.name}</strong>
-          <time>{time(message.createdAt)}</time>
-          <div>{message.content}</div>
-        </article>)}
+        {thread.messages.map(message => {
+          const { role, origin, content, createdAt } = message;
+          const automatic = role === 'user' && origin === 'routine';
+          const style = role === 'user' && origin !== 'manual' ? 'notice' : role;
+          return <article className={style} key={message.id}>
+            <strong>{role === 'assistant' ? bot.name : origin === 'manual' ? 'あなた' : originLabel(origin)}</strong>
+            <time>{time(createdAt)}</time>
+            {automatic ? <details><summary>自動生成された指示を表示</summary><div>{content}</div></details>
+              : <div>{content}</div>}
+          </article>;
+        })}
         {pending.map(([id, output]) => <article key={id} className="stream">
           <strong>{bot.name} · 生成中</strong><div>{output.text}</div>
         </article>)}

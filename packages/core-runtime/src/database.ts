@@ -58,6 +58,18 @@ export function mask(text: string): string {
 type EventData<T> = T extends RuntimeEvent ? Omit<T, 'id' | 'createdAt' | 'threadId' | 'runId'> : never;
 type Parse<T> = { parse(input: unknown): T };
 
+// The first message event survives release of a failed PR reservation. Older
+// ledgers only have positive evidence in the reservation or startRun receipt.
+export function turnOrigin(runId: 'messages.run_id' | 'events.run_id' | 'runs.id' | 'a.run_id') {
+  return `coalesce((SELECT json_extract(first.payload, '$.message.origin') FROM events first
+    WHERE first.run_id=${runId} AND first.type='message.created'
+      AND json_extract(first.payload, '$.message.role')='user'), CASE
+    WHEN EXISTS (SELECT 1 FROM routine_items ri WHERE ri.run_id=${runId}) THEN 'routine'
+    WHEN EXISTS (SELECT 1 FROM idempotency_keys k WHERE k.scope='startRun'
+      AND CAST(json_extract(k.response, '$.id') AS TEXT)=${runId}) THEN 'manual'
+    ELSE 'unknown' END)`;
+}
+
 export class Ledger {
   protected readonly db: DatabaseSync;
   protected readonly operations: OperationLedger;
@@ -84,6 +96,8 @@ export class Ledger {
         BEGIN SELECT RAISE(ABORT, 'immutable_edge'); END`);
       // SQLite appends rowid to the index, allowing a backwards bounded resume on existing v1 profiles.
       this.db.exec("CREATE INDEX IF NOT EXISTS recent_replies ON messages(thread_id) WHERE role='assistant'");
+      this.db.exec(`CREATE INDEX IF NOT EXISTS start_run_receipts
+        ON idempotency_keys(CAST(json_extract(response, '$.id') AS TEXT)) WHERE scope='startRun'`);
       // DatabaseSync blocks the entire event loop, including other runs' heartbeats.
       this.db.exec('PRAGMA busy_timeout=5');
     } catch (error) {
@@ -279,10 +293,15 @@ export class Ledger {
   }
 
   events(threadId: string, after = 0, limit = 64): RuntimeEvent[] {
-    return this.db.prepare(`SELECT * FROM events WHERE thread_id=? AND id>? ORDER BY id LIMIT ?`)
-      .all(threadId, after, limit).map(row => RuntimeEventSchema.parse({
-        ...JSON.parse(String(row.payload)), type: row.type, id: row.id,
-        threadId, createdAt: row.created_at, ...(row.run_id && { runId: row.run_id }),
-      }));
+    return this.db.prepare(`SELECT *, CASE WHEN type='message.created' THEN ${turnOrigin('events.run_id')} END origin
+      FROM events WHERE thread_id=? AND id>? ORDER BY id LIMIT ?`)
+      .all(threadId, after, limit).map(row => {
+        const data = JSON.parse(String(row.payload));
+        if (row.type === 'message.created') data.message.origin = row.origin;
+        return RuntimeEventSchema.parse({
+          ...data, type: row.type, id: row.id,
+          threadId, createdAt: row.created_at, ...(row.run_id && { runId: row.run_id }),
+        });
+      });
   }
 }
