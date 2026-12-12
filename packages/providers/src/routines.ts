@@ -36,6 +36,7 @@ function prompt(pr: PullRequest) {
 
 export class PullRequestScheduler implements RoutineScheduler {
   private readonly active = new Set<string>();
+  private readonly rechecks = new Map<string, { generation: number; since: number; wait: number; until: number }>();
   constructor(private readonly reader: RoutineReader,
     private readonly store: RoutineStore, private readonly clock = () => performance.now()) {}
 
@@ -48,6 +49,10 @@ export class PullRequestScheduler implements RoutineScheduler {
       signal.throwIfAborted();
       const due = RoutineScanSchema.parse(row);
       if (!due.enabled || due.nextRunAt > now || this.active.has(due.id)) continue;
+      const check = this.rechecks.get(due.id);
+      if (check && check.generation === due.generation && now >= check.since &&
+        now - check.since < check.wait && started < check.until) continue;
+      this.rechecks.delete(due.id);
       if (this.reader.canRead && !this.reader.canRead(due.repository)) continue;
       const next = TimestampSchema.parse(now + due.intervalMs);
       const routine = this.store.claim(due, next);
@@ -87,6 +92,11 @@ export class PullRequestScheduler implements RoutineScheduler {
           const wait = Math.min(MAX_RETRY_AFTER_MS, error.retryAfterMs ?? 60_000);
           const retryAt = error instanceof GitHubCooldownError ? error.blockedUntil : Math.max(next, now + elapsed + wait);
           this.store.defer(routine, TimestampSchema.parse(retryAt));
+          // A clock jump can make the durable deadline already due. Avoid claiming
+          // it on every sweep, but never write the temporary clock offset to disk.
+          if (retryAt < now + wait) {
+            this.rechecks.set(routine.id, { generation: routine.generation, since: now, wait, until: started + wait });
+          }
         }
         failure ??= error;
       } finally {

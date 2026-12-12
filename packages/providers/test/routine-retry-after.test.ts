@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { RuntimeStore } from '../../core-runtime/src/index.js';
+import { profile, seed } from '../../core-runtime/test/fixtures.js';
 import { GitHubPullRequestReader, PullRequestScheduler } from '../src/index.js';
 
 const start = Date.parse('2026-01-01T00:00:00Z');
@@ -13,6 +14,73 @@ const pr = {
 };
 
 describe.each(['list', 'detail'])('GitHub 429 on %s', endpoint => {
+  it.each(['same', 'new', 'reopen'])('survives a wall jump and correction: %s Reader', async mode => {
+    let elapsed = 0;
+    let jump = 0;
+    const now = () => start + elapsed + jump;
+    class Store extends RuntimeStore {
+      protected override now() { return now(); }
+    }
+    const path = join(profile(), 'runtime.sqlite');
+    let store = new Store(path);
+    onTestFinished(() => store.close());
+    const { threadId, child } = seed(store);
+    store.createRoutine('watch', { threadId, childBotId: child.id, repository, enabled: true, intervalMs: 60_000 });
+    const signal = new AbortController().signal;
+    const calls: string[] = [];
+    let limited = false;
+    const make = () => new GitHubPullRequestReader({
+      now, elapsed: () => elapsed,
+      async fetch(url) {
+        const kind = new URL(url).pathname.endsWith('/42') ? 'detail' : 'list';
+        calls.push(kind);
+        if (!limited && kind === endpoint) {
+          limited = true;
+          return new Response(null, { status: 429, headers: { 'retry-after': '120' } });
+        }
+        return Response.json(kind === 'list' ? [pr] : pr);
+      },
+    });
+    let reader = make();
+    const schedule = () => new PullRequestScheduler(reader, store.routines, () => elapsed);
+    let scheduler = schedule();
+    const tick = () => scheduler.tick(now(), signal);
+    const restart = () => {
+      if (mode === 'reopen') {
+        store.close();
+        store = new Store(path);
+      }
+      if (mode !== 'same') {
+        reader = make();
+        scheduler = schedule();
+      }
+    };
+    await expect(tick()).rejects.toMatchObject({ code: 'rate_limit', retryAfterMs: 120_000 });
+    const initial = calls.slice();
+    jump = 8 * 60 * 60_000;
+    elapsed = 1000;
+    restart();
+    await expect(tick()).rejects.toMatchObject({ code: 'rate_limit', retryAfterMs: 119_000 });
+    const claim = vi.spyOn(store.routines, 'claim');
+    elapsed++;
+    await tick();
+    expect(claim).not.toHaveBeenCalled();
+    expect(calls).toEqual(initial);
+    elapsed = 119_999;
+    restart();
+    await expect(reader.get(repository, 42, signal, store.routines.githubCooldown))
+      .rejects.toMatchObject({ code: 'rate_limit', retryAfterMs: 1 });
+    jump = 0;
+    await tick();
+    expect(calls).toEqual(initial);
+    expect(store.listRoutines()[0]).toMatchObject({ nextRunAt: start + 120_000, lastSuccessAt: null });
+    elapsed++;
+    await tick();
+    expect(calls.slice(initial.length)).toEqual(['list', 'detail']);
+    expect(store.getThread(threadId).runs).toHaveLength(1);
+    expect(store.listRoutines()[0]?.lastSuccessAt).toBe(now());
+  });
+
   it.each([
     { name: 'restart only', toggle: false, reopen: true, refresh: true },
     { name: 'toggle only', toggle: true, reopen: false, refresh: false },
@@ -96,6 +164,44 @@ describe.each(['list', 'detail'])('GitHub 429 on %s', endpoint => {
       }
     },
   );
+});
+
+it('merges in-flight limits across Readers but isolates SQLite profiles even on one Reader', async () => {
+  const dir = profile();
+  const path = join(dir, 'first.sqlite');
+  let store = new RuntimeStore(path);
+  const other = new RuntimeStore(join(dir, 'other.sqlite'));
+  onTestFinished(() => { store.close(); other.close(); });
+  let elapsed = 0;
+  let now = start;
+  const signal = new AbortController().signal;
+  const queue: ((seconds: number) => void)[] = [];
+  const fetch = vi.fn(async () => {
+    if (queue.length >= 3) return Response.json(pr);
+    return new Promise<Response>(resolve => queue.push(seconds => {
+      resolve(new Response(null, { status: 429, headers: { 'retry-after': String(seconds) } }));
+    }));
+  });
+  const make = () => new GitHubPullRequestReader({ now: () => now, elapsed: () => elapsed, fetch });
+  const reader = make();
+  const read = (r = make(), db = store) => r.get(repository, 42, signal, db.routines.githubCooldown);
+  const pending = [read(reader), read(), read()];
+  for (const [index, seconds] of [60, 120, 10].entries()) {
+    elapsed = index * 1000;
+    now = start + elapsed;
+    queue[index]!(seconds);
+    await expect(pending[index]).rejects.toMatchObject({ code: 'rate_limit' });
+  }
+  expect((await read(reader, other)).number).toBe(42);
+  store.close();
+  store = new RuntimeStore(path);
+  now += 8 * 60 * 60_000;
+  elapsed = 120_999;
+  await expect(read()).rejects.toMatchObject({ code: 'rate_limit', retryAfterMs: 1 });
+  expect(fetch).toHaveBeenCalledTimes(4);
+  elapsed++;
+  expect((await read()).number).toBe(42);
+  expect(fetch).toHaveBeenCalledTimes(5);
 });
 
 it('persists a late 429 but not the stale scan, and resumes both watches at the longest deadline', async () => {
