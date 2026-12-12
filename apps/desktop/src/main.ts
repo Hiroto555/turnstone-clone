@@ -50,6 +50,7 @@ function startup() {
   const core = new Supervisor(join(home, 'runtime'), {
     stream: auth.stream.bind(auth),
     listOpen: auth.listOpen.bind(auth),
+    get: auth.getPullRequest.bind(auth),
     async approve({ provider, runId, attempt }, signal) {
       if (!window && !stopping && !signal.aborted && process.platform === 'darwin') {
         await openWindow(disconnect);

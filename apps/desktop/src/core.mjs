@@ -51,6 +51,12 @@ async function approve({ runId, action, inputHash, attempt }, signal) {
 }
 
 const reader = {
+  async get(repository, number, signal) {
+    for await (const pr of request({ type: 'pulls', repository, number }, signal)) {
+      return PullRequestSchema.parse(pr);
+    }
+    throw new Error('missing_pull_request');
+  },
   async *listOpen(repository, signal) {
     for await (const pr of request({ type: 'pulls', repository }, signal)) {
       yield PullRequestSchema.parse(pr);
