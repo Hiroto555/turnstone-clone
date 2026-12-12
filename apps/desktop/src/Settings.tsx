@@ -15,7 +15,7 @@ export function ProviderCard({ auth, busy, failed, action }: {
   const oauth = provider === 'chatgpt';
   return <article className="card">
     <div className="row"><h3>{names[provider]}</h3>
-      <span className={'badge ' + status}>{labels[status]}</span>
+      <span className={'badge ' + status}>{!oauth && status === 'ready' ? 'キー保存済み' : labels[status]}</span>
     </div>
     {status === 'unavailable' ? <p>{oauth ? 'Codex CLI と OS キーリングを確認してください。' :
       'OS の鍵保管庫を利用できません。ロックを解除して再確認してください。平文では保存しません。'}</p>
@@ -29,6 +29,7 @@ export function ProviderCard({ auth, busy, failed, action }: {
         {oauth && <button onClick={() => action('signOut')}>キャンセル</button>}</>
         : <>
           {status === 'ready' && <button onClick={() => action('signOut')}>接続を解除</button>}
+          {!oauth && status === 'ready' && <button onClick={() => action('signIn')}>キーを更新</button>}
           {status !== 'ready' && <button className="primary" onClick={() =>
             action(status === 'unavailable' ? 'status' : 'signIn')}>
             {status === 'unavailable' ? '再確認' : !oauth ? '安全に取り込む'
