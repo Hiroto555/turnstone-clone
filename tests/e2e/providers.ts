@@ -9,10 +9,13 @@ export async function services(app: ElectronApplication) {
     const keys = { openai: 'sk-' + crypto.randomUUID(), github: 'ghp_' + crypto.randomUUID() };
     const keyring = new Map<string, string>();
     let respond: ((allow: boolean) => void) | undefined;
+    let finishLogin: () => void;
+    const browser = new Promise<void>(resolve => { finishLogin = resolve; });
     const state = {
       copy(provider: keyof typeof keys) { copied = keys[provider]; },
       clipboardEmpty: () => !copied,
       login: '',
+      finishLogin: () => finishLogin(),
       prompt: '',
       decide(allow: boolean) {
         if (!respond) throw new Error('No pending decision');
@@ -34,7 +37,10 @@ export async function services(app: ElectronApplication) {
       },
       decryptString: (data: Buffer) => keyring.get(data.toString()),
     });
-    shell.openExternal = async (url: string) => { state.login = url; };
+    shell.openExternal = async (url: string) => {
+      state.login = url;
+      await browser;
+    };
     dialog.showMessageBox = async (first, second?: Electron.MessageBoxOptions) => {
       const options = second ?? first as Electron.MessageBoxOptions;
       if (state.prompt) throw new Error('Overlapping prompts');

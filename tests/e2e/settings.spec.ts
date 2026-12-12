@@ -48,8 +48,11 @@ test('IPC key import and Codex status expose only public metadata across reload'
   const oauth = card(page, 'ChatGPT Subscription');
   await expect(oauth).toContainText('未接続');
   await button(page, 'ChatGPT でログイン').click();
+  await expect(oauth).toContainText('ブラウザでの認証を待っています');
+  await expect.poll(() => native.evaluate(state => state.login)).toBe('https://auth.openai.com/oauth/authorize?state=e2e');
+  await native.evaluate(state => state.finishLogin());
   await expect(oauth).toContainText('接続済み');
-  expect(await native.evaluate(state => state.login)).toBe('https://auth.openai.com/oauth/authorize');
+  await expect(oauth.getByRole('alert')).toHaveCount(0);
   await checkBoundary(page);
   await page.reload();
   await button(page, '接続設定').click();

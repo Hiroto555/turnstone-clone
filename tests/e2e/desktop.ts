@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron, expect, test as base, type ElectronApplication, type Page } from '@playwright/test';
@@ -23,7 +23,10 @@ export const test = base.extend<{ profile: string; app: ElectronApplication }>({
     const app = await _electron.launch({
       executablePath, chromiumSandbox: true,
       args: ['--user-data-dir=' + profile, '-r', join(import.meta.dirname, 'observe.mjs'), desktop],
-      env: { ...process.env, HOME: profile, PATH: join(profile, 'bin') + delimiter + process.env.PATH },
+      env: {
+        ...process.env, HOME: profile, PATH: join(profile, 'bin') + delimiter + process.env.PATH,
+        XAUTHORITY: process.env.XAUTHORITY ?? join(homedir(), '.Xauthority'),
+      },
     });
     try {
       expect(await app.evaluate(({ app }) => app.getPath('userData'))).toBe(profile);
