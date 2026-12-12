@@ -127,6 +127,9 @@ header select { max-width: 210px; font-size: 13px; }
 .log article div, .items li div, .preview, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log article div { margin-top: 6px; line-height: 1.85; font-size: 15px; }
 .log .user { align-self: flex-end; background: #eff5f2; padding: 12px 18px; border-radius: 18px 18px 3px; }
+.log .notice { align-self: flex-start; border-left: 3px solid var(--line); padding-left: 14px; }
+.chat summary { cursor: pointer; color: var(--accent); margin-top: 6px; font-size: 13px; }
+.tree details p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .stream strong { color: var(--accent); }
 .demo { margin-inline: 6%; display: flex; gap: 10px; align-items: center; }
 .demo button { color: var(--accent); }

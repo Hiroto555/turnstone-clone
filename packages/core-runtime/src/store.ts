@@ -204,7 +204,7 @@ export class RuntimeStore extends Services {
         SELECT ?, coalesce(max(generation),0)+1, ?, ?, ? FROM fanouts WHERE parent_run_id=? RETURNING generation`,
       parent.id, key, steps.length, parent.attempt, parent.id)!.generation);
       const scheduled = steps.map(({ stepKey, childBotId, prompt }, ordinal) => {
-        const child = this.enqueue(parent.threadId, childBotId, parent.id, prompt, now);
+        const child = this.enqueue(parent.threadId, childBotId, { parentId: parent.id }, prompt, now);
         this.run(`INSERT INTO delegations(parent_run_id,parent_generation,step_key,ordinal,child_run_id,created_at)
           VALUES (?,?,?,?,?,?)`, parent.id, generation, stepKey, ordinal, child.id, now);
         this.append(parent.threadId, parent.id, now, { type: 'delegation.created', delegation: {

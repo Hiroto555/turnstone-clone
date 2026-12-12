@@ -58,6 +58,16 @@ test('routine isolates both requests and delivers only the parent once, even on 
   await decide(native, 'OpenAI API に送信しますか？', true);
   await expect(answers(page)).toHaveText(['Answer 1']);
   const { parent, child } = await schedule(page);
+  const log = page.getByRole('log');
+  const checkOrigins = async () => {
+    await expect(log.locator('article.user > div')).toHaveText(['Unrelated previous prompt']);
+    await expect(log.getByText('あなた', { exact: true })).toHaveCount(1);
+    await expect(log.getByText('定期巡回', { exact: true })).toBeVisible();
+    await expect(log.getByText(/Restore SSE from cursor/)).toBeHidden();
+  };
+  await checkOrigins();
+  await log.getByText('自動生成された指示を表示').click();
+  await expect(log.getByText(/Restore SSE from cursor/)).toBeVisible();
   const pending = await snapshot();
   expect(pending.delegations).toHaveLength(1);
   const { parentRunId, childRunId } = pending.delegations[0]!;
@@ -79,6 +89,8 @@ test('routine isolates both requests and delivers only the parent once, even on 
   expect(inputs[2]![1]!.content).toContain('Answer 2');
 
   await button(page, '定期実行').click();
+  await expect(page.getByRole('listitem').filter({ hasText: 'Answer 1' })).toContainText('手動');
+  await expect(page.getByRole('listitem').filter({ hasText: 'Answer 3' })).toContainText('定期巡回');
   const lastSuccess = () => page.evaluate(async () => (await window.turnstone!.listRoutines({}))[0]!.lastSuccessAt);
   await expect.poll(lastSuccess).not.toBeNull();
   const firstScan = await lastSuccess();
@@ -94,6 +106,7 @@ test('routine isolates both requests and delivers only the parent once, even on 
   await page.reload();
   await button(page, 'Parent').click();
   await expect(answers(page)).toHaveText(['Answer 1', 'Answer 3']);
+  await checkOrigins();
   const saved = await snapshot();
   expect(saved.runs).toHaveLength(3);
   expect(saved.delegations).toMatchObject([{ parentRunId, childRunId, resolvedAt: expect.any(Number) }]);
@@ -142,6 +155,8 @@ test('SIGKILL during delegation resumes the same SSE cursor and delivers once af
     await decide(native, parentRunId, true);
     await expect(parent.getByText('completed')).toHaveCount(2);
     await expect(answers(page)).toHaveText(['Answer 2']);
+    await expect(page.getByRole('log').getByText('定期巡回', { exact: true })).toBeVisible();
+    await expect(page.getByRole('log').getByText('あなた', { exact: true })).toHaveCount(0);
     expect(await native.evaluate(state => state.inputs.length)).toBe(2);
     const after = await snapshot();
     expect(after.cursor).toBeGreaterThan(before.cursor);

@@ -1,6 +1,12 @@
-import type { Bot, RunStatus } from '@turnstone/shared';
+import type { Bot, Message, RunStatus } from '@turnstone/shared';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { redact } from './privacy.js';
+
+export function originLabel(origin: Message['origin']) {
+  if (origin === 'routine') return '定期巡回';
+  if (origin === 'manual') return '手動';
+  return '送信元不明';
+}
 
 const paths = {
   stone: 'M3 16 8 6l8-3 5 8-5 9H6z M3 16l10-4 3-9 M13 12l3 8 M13 12l8-1 M8 6l5 6',

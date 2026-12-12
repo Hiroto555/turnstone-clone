@@ -51,6 +51,26 @@ it('enforces strict query, cursor, size, media and idempotency contracts', async
   expect(await call('listBots', {})).toEqual([]);
 });
 
+it('streams a routine initiator on the first message before delegation and replays it unchanged', async () => {
+  const { store, stream, call } = await serve();
+  const { threadId, child, input } = seed(store);
+  const routine = store.createRoutine('watch', {
+    threadId, childBotId: child.id, repository: 'owner/repo', intervalMs: 60_000, enabled: true,
+  });
+  const { cursor } = await call('getThread', { threadId });
+  const live = await stream(threadId, cursor);
+  expect(store.routines.enqueue(routine, 42, input.prompt)).toBe(true);
+  const first = await live.take(1);
+  await live.reader.cancel();
+  expect(first).toMatchObject([{ type: 'message.created', message: { origin: 'routine', role: 'user' } }]);
+  const replay = await stream(threadId, cursor);
+  expect(await replay.take(1)).toEqual(first);
+  await replay.reader.cancel();
+  await call('startRun', input);
+  expect((await call('getThread', { threadId })).messages.filter(m => m.role === 'user').map(m => m.origin))
+    .toEqual(['routine', 'manual']);
+});
+
 it('normalizes retries and preserves the accepted response on repeated POSTs', async () => {
   const { call, url } = await serve();
   const parent = await call('createBot', bot, 'key');

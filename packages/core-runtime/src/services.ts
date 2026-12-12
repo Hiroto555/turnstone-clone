@@ -81,7 +81,7 @@ export class Services extends Catalog {
         this.routines.has(r, pr)) return false;
       const { threadId } = current;
       const input = http.startRun.input.parse({ threadId, prompt });
-      const run = this.enqueue(threadId, this.thread(threadId).botId, null, input.prompt, now);
+      const run = this.enqueue(threadId, this.thread(threadId).botId, { origin: 'routine' }, input.prompt, now);
       this.run('INSERT INTO routine_items VALUES (?,?,?)', r.id, pr, run.id);
       return true;
     }),

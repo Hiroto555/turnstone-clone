@@ -3,7 +3,7 @@ import {
   BotSchema, GenerationDelegationSchema, HISTORY_BYTES, HISTORY_LIMIT, MessageSchema, RunSchema, ThreadSchema, http,
   type ApiInput, type ApiOutput, type Message, type Run,
 } from '@turnstone/shared';
-import { Ledger, RuntimeError, hash, mask } from './database.js';
+import { Ledger, RuntimeError, hash, mask, turnOrigin } from './database.js';
 
 const runs = `SELECT id, thread_id threadId, bot_id botId, parent_run_id parentRunId, prompt,
   status, attempt, available_at availableAt, result, error_code errorCode, created_at createdAt,
@@ -12,7 +12,8 @@ export const delegations = `SELECT parent_run_id parentRunId, child_run_id child
   parent_generation generation, ordinal, step_key stepKey, created_at createdAt, resolved_at resolvedAt FROM delegations`;
 const bots = 'SELECT id, name, instructions, model, provider, created_at createdAt FROM bots';
 const threads = 'SELECT id, bot_id botId, created_at createdAt FROM threads';
-const messages = 'SELECT id, thread_id threadId, run_id runId, role, content, created_at createdAt FROM messages';
+const messages = `SELECT id, thread_id threadId, run_id runId, role, content, created_at createdAt,
+  ${turnOrigin('messages.run_id')} origin FROM messages`;
 
 export class Catalog extends Ledger {
   bot(id: string) {
@@ -79,6 +80,7 @@ export class Catalog extends Ledger {
       FROM messages a JOIN messages u ON u.run_id=a.run_id AND u.role='user'
       WHERE a.thread_id=? AND a.role='assistant'
         AND a.rowid < (SELECT rowid FROM messages WHERE run_id=? AND role='user')
+        AND ${turnOrigin('a.run_id')}='manual'
       ORDER BY a.rowid DESC LIMIT ?
     ), budget AS (
       SELECT run_id, sum(size) OVER (ORDER BY completed DESC) AS total FROM recent
@@ -89,23 +91,27 @@ export class Catalog extends Ledger {
   startRun(key: string, input: ApiInput<'startRun'>) {
     const value = http.startRun.input.parse(input);
     return this.once('startRun', key, hash(value), RunSchema, now =>
-      this.enqueue(value.threadId, this.thread(value.threadId).botId, null, value.prompt, now));
+      this.enqueue(value.threadId, this.thread(value.threadId).botId, { origin: 'manual' }, value.prompt, now));
   }
 
-  protected enqueue(threadId: string, botId: string, parentId: string | null, prompt: string, now: number) {
+  protected enqueue(threadId: string, botId: string, source: { origin: 'manual' | 'routine' } | { parentId: string },
+    prompt: string, now: number) {
+    const parentId = 'parentId' in source ? source.parentId : null;
     const id = randomUUID();
     const safe = mask(prompt);
     if (!safe.trim() || safe.length > 65536) throw new RuntimeError('invalid_request');
     this.run(`INSERT INTO runs(id,thread_id,bot_id,parent_run_id,prompt,status,available_at,created_at,updated_at)
       VALUES (?,?,?,?,?,'queued',?,?,?)`, id, threadId, botId, parentId, safe, now, now, now);
     const run = this.getRun(id);
-    if (!parentId) this.message(run, 'user', safe, now);
+    if ('origin' in source) this.message(run, 'user', safe, now, source.origin);
     this.append(threadId, id, now, { type: 'run.status', status: 'queued', errorCode: null });
     return run;
   }
 
-  protected message(run: Run, role: Message['role'], content: string, now: number) {
-    const message = { id: randomUUID(), runId: run.id, threadId: run.threadId, role, content, createdAt: now };
+  protected message(run: Run, role: Message['role'], content: string, now: number,
+    origin = this.one(MessageSchema.pick({ origin: true }),
+      `SELECT ${turnOrigin('runs.id')} origin FROM runs WHERE id=?`, run.id).origin) {
+    const message = { id: randomUUID(), runId: run.id, threadId: run.threadId, role, origin, content, createdAt: now };
     this.run('INSERT INTO messages VALUES (?,?,?,?,?,?)', message.id, run.threadId, run.id, role, content, now);
     this.append(run.threadId, run.id, now, { type: 'message.created', message });
   }
