@@ -84,7 +84,8 @@ export class CodexRpc {
     child.stdin.on('error', fail);
     child.stderr.on('error', fail);
     child.stderr.resume();
-    this.stdout = lines(child.stdout);
+    // The launch gate can succeed even though exec fails before the first byte.
+    this.stdout = lines(child.stdout, 'unavailable');
     signal.addEventListener('abort', this.interrupt, { once: true });
   }
 

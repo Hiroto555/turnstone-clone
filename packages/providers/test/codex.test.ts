@@ -217,8 +217,15 @@ it('handles missing CLI without an uncaught process error', async () => {
   const { options } = await fixture();
   const driver = new CodexProvider({ ...options, executable: join(options.codexHome, 'missing') });
   expect(await driver.status()).toEqual({ provider: 'chatgpt', status: 'unavailable' });
+  expect(await collect(driver)).toEqual([{ type: 'error', code: 'unavailable' }]);
   expect((await new CodexProvider(options).status()).status).toBe('ready');
 });
+
+it.each([['startupExit', 'unavailable'], ['startupPartial', 'invalid_response']])(
+  'distinguishes no output from truncated output during initialize (%s)', async (mode, code) => {
+    const { provider } = await fixture(mode);
+    expect(await collect(provider)).toEqual([{ type: 'error', code }]);
+  });
 
 it('does not take over a profile on an inconclusive owner probe', async () => {
   const { options, provider, capture } = await fixture();
@@ -248,6 +255,8 @@ const ids = { threadId: 't', turnId: 'v', itemId: 'msg' };
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   fs.appendFileSync('capture', line + '\n');
   const { id, method } = JSON.parse(line);
+  if (mode === 'startupExit' && method === 'initialize') return process.exit(127);
+  if (mode === 'startupPartial' && method === 'initialize') return process.stdout.end('{');
   const reply = result => send({id, result});
   if (method === 'initialized') return;
   if (method === 'account/read') return reply({account:{type:mode === 'apiKey' ? 'apiKey' : 'chatgpt'}});

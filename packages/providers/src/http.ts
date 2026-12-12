@@ -45,11 +45,13 @@ export async function* bodyChunks(response: Response, signal: AbortSignal) {
 export const MAX_FRAME_BYTES = 4_000_000;
 
 // Bound the wire bytes before decoding. LF cannot occur inside a UTF-8 sequence.
-export async function* lines(chunks: AsyncIterable<Uint8Array>) {
+export async function* lines(chunks: AsyncIterable<Uint8Array>, emptyStream: 'invalid_response' | 'unavailable' = 'invalid_response') {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   let bytes = 0;
+  let received = false;
   for await (const chunk of chunks) {
+    if (chunk.length) received = true;
     for (let start = 0; start < chunk.length;) {
       const lf = chunk.indexOf(10, start);
       bytes += (lf < 0 ? chunk.length : lf) - start;
@@ -64,5 +66,5 @@ export async function* lines(chunks: AsyncIterable<Uint8Array>) {
     }
   }
   // Neither protocol allows EOF in place of a terminal event, even at a character boundary.
-  invalid();
+  throw new ProviderError(received ? 'invalid_response' : emptyStream);
 }
