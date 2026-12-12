@@ -158,6 +158,7 @@ async function http<T>(config: Extract<McpTransport, { kind: 'http' }>, signal: 
       const response = await abortable((config.fetch ?? fetch)(endpoint.href, init), active);
       clearTimeout(timer);
       timer = setTimeout(() => timeout.abort(), 15_000);
+      if (response.redirected || response.status !== (id ? 200 : 202)) invalid();
       const session = response.headers.get('mcp-session-id');
       if (method === 'initialize') {
         if (session !== null) {
@@ -166,9 +167,7 @@ async function http<T>(config: Extract<McpTransport, { kind: 'http' }>, signal: 
         }
         headers['MCP-Protocol-Version'] = protocolVersion;
       } else if (session !== null && session !== headers['Mcp-Session-Id']) invalid();
-      if (response.redirected) invalid();
-      if (!id && response.status === 202) return {};
-      if (!id || response.status !== 200) invalid();
+      if (!id) return {};
       const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
       async function* chunks() {
         for await (const chunk of bounded(bodyChunks(response, active))) {
@@ -186,8 +185,23 @@ async function http<T>(config: Extract<McpTransport, { kind: 'http' }>, signal: 
       timeout.abort();
     }
   };
-  const call = await initialize(exchange);
-  return use(call, [token ?? '', headers['Mcp-Session-Id'] ?? '']);
+  try {
+    const call = await initialize(exchange);
+    return await use(call, [token ?? '', headers['Mcp-Session-Id'] ?? '']);
+  } finally {
+    if (headers['Mcp-Session-Id']) {
+      // Session termination is independent of Stop and cannot change the tool outcome.
+      const cleanup = AbortSignal.timeout(1_000);
+      try {
+        const response = await abortable((config.fetch ?? fetch)(endpoint.href, {
+          method: 'DELETE', headers, signal: cleanup, redirect: 'error', credentials: 'omit',
+        }), cleanup);
+        void response.body?.cancel().catch(() => {});
+      } catch {
+        // Servers may not support explicit termination. Never replay on cleanup failure.
+      }
+    }
+  }
 }
 
 /** A fresh connection per invocation: no shared pending IDs, reconnection or write replay. */
