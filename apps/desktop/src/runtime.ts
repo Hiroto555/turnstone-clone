@@ -25,6 +25,9 @@ export async function callCore<K extends Operation>(
   const data = input.parse(args[0]);
   const body = JSON.stringify(data);
   if (Buffer.byteLength(body) > 2 ** 20) throw new RuntimeError('invalid_request');
+  if (operation === 'commitBrain' && body !== JSON.stringify(publicData(data, [endpoint.token]))) {
+    throw new RuntimeError('masked_brain');
+  }
   const signal = AbortSignal.timeout(15_000);
   const response = method === 'GET'
     ? await request(endpoint, path + '?' + new URLSearchParams(data as Record<string, string>), { signal })
@@ -36,7 +39,9 @@ export async function callCore<K extends Operation>(
   const parsed = output.parse(await response.json());
   const safe = publicData(parsed, [endpoint.token]);
   if ((operation === 'readBrain' || operation === 'commitBrain') &&
-      JSON.stringify(parsed) !== JSON.stringify(safe)) throw new RuntimeError('masked_brain');
+      JSON.stringify(parsed) !== JSON.stringify(safe)) {
+    throw new RuntimeError(operation === 'commitBrain' ? 'masked_result' : 'masked_brain');
+  }
   return output.parse(safe) as ApiOutput<K>;
 }
 

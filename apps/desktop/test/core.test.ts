@@ -21,7 +21,7 @@ it('rejects missing, changed and reused model approvals on the private channel',
     yield { type: 'done', text: 'OK' } as const;
   });
   const dispose = serve(child as unknown as ChildProcess, {
-    approve: async () => true, stream, listOpen: vi.fn(),
+    approve: async () => true, stream, listOpen: vi.fn(), get: vi.fn(),
   });
   async function request(data: object) {
     const id = randomUUID();
@@ -67,6 +67,7 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   });
   const approvals: string[] = [];
   const calls: string[] = [];
+  let limitedAt = 0;
   const broker: Broker = {
     async approve({ provider }) {
       approvals.push(provider);
@@ -78,10 +79,15 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
       yield { type: 'done', text: provider + ' answer' };
     },
     async *listOpen(repository) {
+      yield { repository, number: 1, title: 'List only', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
+    },
+    async get(repository, number) {
       if (repository === 'example/limited') {
+        await new Promise(resolve => setTimeout(resolve, 40));
+        limitedAt = Date.now();
         throw Object.assign(new Error('private'), { code: 'rate_limit', retryAfterMs: 300_000 });
       }
-      yield { repository, number: 1, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
+      return { repository, number, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
     },
   };
   const dispose = serve(child, broker);
@@ -124,7 +130,8 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   }, 'limited']);
   await vi.waitFor(async () => {
     const list = await callCore(endpoint, 'listRoutines', [{}]);
-    expect(list.find(item => item.id === limited.id)?.nextRunAt).toBeGreaterThanOrEqual(now + 300_000);
+    expect(limitedAt).toBeGreaterThan(now);
+    expect(list.find(item => item.id === limited.id)?.nextRunAt).toBeGreaterThanOrEqual(limitedAt + 300_000);
   }, { timeout: 5000 });
   child.send({ type: 'stop' });
   expect(await exit).toEqual([0, null]);
