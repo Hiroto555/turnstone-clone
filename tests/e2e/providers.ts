@@ -12,6 +12,7 @@ export async function services(app: ElectronApplication) {
     let finishLogin: () => void;
     const browser = new Promise<void>(resolve => { finishLogin = resolve; });
     const state = {
+      locked: false,
       copy(provider: keyof typeof keys) { copied = keys[provider]; },
       clipboardEmpty: () => !copied,
       login: '',
@@ -35,7 +36,10 @@ export async function services(app: ElectronApplication) {
         keyring.set(id, value);
         return Buffer.from(id);
       },
-      decryptString: (data: Buffer) => keyring.get(data.toString()),
+      decryptString(data: Buffer) {
+        if (state.locked) throw new Error('Locked');
+        return keyring.get(data.toString());
+      },
     });
     shell.openExternal = async (url: string) => {
       state.login = url;

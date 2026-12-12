@@ -24,11 +24,11 @@ export class Vault {
   }
 
   private file(provider: Key) {
-    this.assertAvailable();
     return join(this.directory, provider + '.bin');
   }
 
   read(provider: Key) {
+    this.assertAvailable();
     const file = this.file(provider);
     let encrypted;
     try {
@@ -37,13 +37,17 @@ export class Vault {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
-    return this.storage.decryptString(encrypted);
+    const value = this.storage.decryptString(encrypted);
+    if (!value?.trim()) throw new Error('Unavailable');
+    return value;
   }
 
   write(provider: Key, value: string) {
     this.read(provider); // A locked or damaged record must never be silently replaced.
+    this.assertAvailable();
     const file = this.file(provider);
     const encrypted = this.storage.encryptString(value);
+    if (!encrypted.length) throw new Error('Unavailable');
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const temp = file + '.' + randomUUID();
     try {
@@ -107,7 +111,7 @@ export class Auth {
   async status(provider: Provider): Promise<AuthStatus> {
     try {
       if (provider === 'chatgpt') return await (await this.client()).status();
-      return { provider, status: this.vault.read(provider) ? 'ready' : 'signed_out' };
+      return { provider, status: this.vault.read(provider) === null ? 'signed_out' : 'ready' };
     } catch {
       return { provider, status: 'unavailable' };
     }
@@ -135,7 +139,9 @@ export class Auth {
       const pattern = provider === 'openai' ? /^sk-[\w-]{12,500}$/ : /^(github_pat_|ghp_)[\w-]{12,500}$/;
       if (!pattern.test(key)) throw new Error('Invalid key');
       this.vault.write(provider, key);
-      if ((await this.native.readText().catch(() => '')).trim() === key) this.native.clear();
+      const clipboard = await this.native.readText().catch(() => '');
+      if (clipboard.trim() === key) this.native.clear();
+      request.signal.throwIfAborted();
       return { provider, status: 'ready' };
     } finally {
       this.pending.delete(provider);

@@ -6,6 +6,7 @@ const names = { openai: 'OpenAI API', chatgpt: 'ChatGPT Subscription', github: '
 const labels = {
   ready: '接続済み', reauth_required: '認証期限切れ', signed_out: '未接続', unavailable: '利用不可',
 };
+const keyLabels = { ...labels, ready: 'キー保存済み', signed_out: '未接続（キー未登録）' };
 
 export function ProviderCard({ auth, busy, failed, action }: {
   auth: AuthStatus; busy: boolean; failed: boolean;
@@ -15,10 +16,11 @@ export function ProviderCard({ auth, busy, failed, action }: {
   const oauth = provider === 'chatgpt';
   return <article className="card">
     <div className="row"><h3>{names[provider]}</h3>
-      <span className={'badge ' + status}>{!oauth && status === 'ready' ? 'キー保存済み' : labels[status]}</span>
+      <span className={'badge ' + status}>{(oauth ? labels : keyLabels)[status]}</span>
     </div>
     {status === 'unavailable' ? <p>{oauth ? 'Codex CLI と OS キーリングを確認してください。' :
-      'OS の鍵保管庫を利用できません。ロックを解除して再確認してください。平文では保存しません。'}</p>
+      'キーの登録状態を確認できません。保存済みのキーは上書きしません。' +
+      'OS の鍵保管庫がロック中の場合は解除してから再確認してください。'}</p>
       : <p>{oauth ? 'システムブラウザでログインします。認証情報は Codex が管理します。'
         : (provider === 'openai' ? 'API キー' : 'Pull requests 読み取り専用のトークン') +
           'をコピー後、OS の確認画面で取り込んでください。保存後にクリップボードから消去します。'}</p>}
@@ -49,14 +51,15 @@ function Provider({ api, provider }: { api: WorkspaceBridge; provider: AuthStatu
     if (operation) return;
     const current = sequence.current;
     let active = true;
-    const refresh = () => void api.status(provider).then(result => {
-      if (active && current === sequence.current) setAuth(result);
-    }).catch(() => {
-      if (active && current === sequence.current) setAuth({ provider, status: 'unavailable' });
-    });
-    refresh();
-    const timer = window.setInterval(refresh, 60_000);
-    return () => { active = false; clearInterval(timer); };
+    let timer: number;
+    const refresh = async () => {
+      const result = await api.status(provider).catch(() => ({ provider, status: 'unavailable' } as const));
+      if (!active || current !== sequence.current) return;
+      setAuth(result);
+      timer = window.setTimeout(refresh, 60_000);
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
   }, [api, provider, operation]);
   if (!auth) return <p>{names[provider]} を確認中…</p>;
   if (operation === 'signOut' || operation === 'status') return <p role="status">{names[provider]} を確認中…</p>;

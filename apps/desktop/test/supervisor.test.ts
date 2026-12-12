@@ -5,6 +5,7 @@ import { Supervisor } from '../src/supervisor.js';
 
 vi.mock('node:child_process', () => ({ fork: vi.fn() }));
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+afterEach(() => vi.unstubAllGlobals());
 
 function child() {
   const process = Object.assign(new EventEmitter(), {
@@ -13,6 +14,94 @@ function child() {
   vi.mocked(fork).mockReturnValueOnce(process as unknown as ReturnType<typeof fork>);
   return process;
 }
+
+function waking() {
+  vi.useFakeTimers();
+  const first = child();
+  const supervisor = new Supervisor('/profile');
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  supervisor.start();
+  first.emit('message', { type: 'ready', port: 4000 });
+  for (let i = 0; i < 10; i++) expect(supervisor.resume()).toBe(i === 0);
+  return { first, supervisor, fetch };
+}
+
+it('coalesces ten resumes and tolerates one transient failure on the current generation', async () => {
+  const { first, supervisor, fetch } = waking();
+  const endpoint = supervisor.current();
+  fetch.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(Response.json({ ok: true }));
+  await vi.advanceTimersByTimeAsync(300);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(supervisor.resume()).toBe(false);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [url, options] of fetch.mock.calls) {
+    expect(url).toBe('http://127.0.0.1:4000/v1/health?');
+    expect(options.headers.Authorization).toBe('Bearer ' + endpoint.token);
+  }
+  expect(supervisor.current()).toBe(endpoint);
+  expect(first.send).toHaveBeenCalledOnce();
+  expect(first.kill).not.toHaveBeenCalled();
+  expect(fork).toHaveBeenCalledOnce();
+  expect(supervisor.resume()).toBe(true);
+});
+
+it('bounds two hung probes, drains once and waits for close before restarting a writer', async () => {
+  const { first, supervisor, fetch } = waking();
+  const second = child();
+  fetch.mockImplementation((_, { signal }) => new Promise((_, reject) =>
+    signal.addEventListener('abort', () => reject(new Error()))));
+  await vi.advanceTimersByTimeAsync(7_000);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(first.send).toHaveBeenCalledTimes(2);
+  expect(first.send).toHaveBeenLastCalledWith({ type: 'stop' });
+  expect(supervisor.current).toThrow();
+  expect(supervisor.resume()).toBe(false);
+  supervisor.retryNow();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(first.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL');
+  expect(fork).toHaveBeenCalledOnce();
+  first.emit('close');
+  await vi.advanceTimersByTimeAsync(500);
+  second.emit('message', { type: 'ready', port: 4001 });
+  await vi.runAllTimersAsync();
+  expect(supervisor.current().port).toBe(4001);
+  expect(fork).toHaveBeenCalledTimes(2);
+});
+
+it('ignores a late second failure after a generation change even on a reused port', async () => {
+  const { first, supervisor, fetch } = waking();
+  const second = child();
+  let fail!: () => void;
+  fetch.mockResolvedValueOnce(Response.json({ ok: false }))
+    .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  first.emit('close');
+  await vi.advanceTimersByTimeAsync(500);
+  second.emit('message', { type: 'ready', port: 4000 });
+  fail();
+  await vi.runAllTimersAsync();
+  expect(supervisor.status()).toBe('ready');
+  expect(second.send).toHaveBeenCalledOnce();
+  expect(second.kill).not.toHaveBeenCalled();
+  expect(supervisor.resume()).toBe(true);
+});
+
+it.each([300, 1000])('fences wake retries when shutdown starts at %i ms', async ms => {
+  const { first, supervisor, fetch } = waking();
+  fetch.mockRejectedValue(new Error());
+  await vi.advanceTimersByTimeAsync(ms);
+  const stopping = supervisor.stop();
+  expect(supervisor.resume()).toBe(false);
+  first.emit('close');
+  await stopping;
+  await vi.runAllTimersAsync();
+  expect(first.send).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(ms === 300 ? 1 : 2);
+  expect(fork).toHaveBeenCalledOnce();
+});
 
 it('keeps the bearer on private IPC, fences dead children and waits for stop before shutdown', async () => {
   vi.useFakeTimers();

@@ -8,6 +8,7 @@ import { publicData } from './privacy.js';
 import type { CoreState } from './bridge.js';
 
 export interface Services extends AuthController {
+  resumes?: EventTarget;
   version: string;
   coreState(): CoreState;
   endpoint: () => Endpoint;
@@ -77,7 +78,7 @@ export function register(
         return;
       }
       sender.send('turnstone:notice', key, notice);
-    }).catch(() => stream.abort()).finally(() => {
+    }, services.resumes).catch(() => stream.abort()).finally(() => {
       if (streams.get(key) === stream) streams.delete(key);
     });
   });

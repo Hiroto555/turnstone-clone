@@ -2,7 +2,6 @@ import {
   ApiErrorSchema, IdempotencyKeySchema, http, idempotencyHeader, sse,
   type ApiOutput, type Operation, type RuntimeEvent,
 } from '@turnstone/shared';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { Notice } from './bridge.js';
 import { eventFilter, publicData } from './privacy.js';
 
@@ -18,7 +17,7 @@ function request(endpoint: Endpoint, path: string, init: RequestInit) {
 export class RuntimeError extends Error {}
 
 export async function callCore<K extends Operation>(
-  endpoint: Endpoint, operation: K, args: unknown[],
+  endpoint: Endpoint, operation: K, args: unknown[], signal = AbortSignal.timeout(15_000),
 ): Promise<ApiOutput<K>> {
   const { method, path, input, output } = http[operation];
   if (args.length !== (method === 'GET' ? 1 : 2)) throw new RuntimeError('invalid_request');
@@ -28,7 +27,6 @@ export async function callCore<K extends Operation>(
   if (operation === 'commitBrain' && body !== JSON.stringify(publicData(data, [endpoint.token]))) {
     throw new RuntimeError('masked_brain');
   }
-  const signal = AbortSignal.timeout(15_000);
   const response = method === 'GET'
     ? await request(endpoint, path + '?' + new URLSearchParams(data as Record<string, string>), { signal })
     : await request(endpoint, path, {
@@ -92,14 +90,28 @@ export async function* readEvents(response: Response, threadId: string, heartbea
   }
 }
 
+function waitForRetry(backoff: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) return resolve();
+    const jitter = Math.round(backoff * (0.5 + Math.random() / 2));
+    const timer = setTimeout(done, jitter);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done);
+  });
+}
+
 export async function follow(
   endpoint: () => Endpoint, threadId: string, cursor: number, signal: AbortSignal,
-  publish: (notice: Notice) => void,
+  publish: (notice: Notice) => void, resumes?: EventTarget,
 ) {
   let backoff = 300;
   const tokens: string[] = [];
   const filter = eventFilter(tokens);
-  while (!signal.aborted) {
+  async function connect(attempt: AbortSignal) {
     const connection = new AbortController();
     const timeout = setTimeout(() => connection.abort(), 60_000);
     try {
@@ -111,15 +123,15 @@ export async function follow(
       }
       const response = await request(server, sse.path + '?' + new URLSearchParams({ threadId }), {
         headers: { Accept: sse.contentType, [sse.cursorHeader]: String(cursor) },
-        signal: AbortSignal.any([signal, connection.signal]),
+        signal: AbortSignal.any([attempt, connection.signal]),
       });
       if (!response.ok || !response.headers.get('content-type')?.startsWith(sse.contentType)) {
         throw new Error('Offline');
       }
-      if (signal.aborted) return;
+      if (attempt.aborted) return;
       publish({ connection: 'live' });
       for await (const event of readEvents(response, threadId, () => timeout.refresh())) {
-        if (signal.aborted) return;
+        if (attempt.aborted) return;
         if (event.id <= cursor) continue;
         publish({ event: sse.event.parse(filter(event)) });
         cursor = event.id;
@@ -131,9 +143,27 @@ export async function follow(
       clearTimeout(timeout);
       connection.abort();
     }
-    if (signal.aborted) return;
-    publish({ connection: 'reconnecting' });
-    await delay(backoff, undefined, { signal }).catch(() => {});
-    backoff = Math.min(backoff * 2, 10_000);
+  }
+
+  // Wake interrupts either the old socket or its retry, never starts a second loop.
+  while (!signal.aborted) {
+    const wake = new AbortController();
+    const resume = () => wake.abort();
+    const attempt = AbortSignal.any([signal, wake.signal]);
+    resumes?.addEventListener('resume', resume);
+    try {
+      await connect(attempt);
+      if (signal.aborted) return;
+      publish({ connection: 'reconnecting' });
+      await waitForRetry(backoff, attempt);
+    } finally {
+      resumes?.removeEventListener('resume', resume);
+    }
+    if (wake.signal.aborted) {
+      backoff = 300;
+      await waitForRetry(backoff, signal);
+    } else {
+      backoff = Math.min(backoff * 2, 10_000);
+    }
   }
 }

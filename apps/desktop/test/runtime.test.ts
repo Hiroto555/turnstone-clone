@@ -5,6 +5,7 @@ import { callCore, follow, readEvents } from '../src/runtime.js';
 import type { Notice } from '../src/bridge.js';
 
 afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 const endpoint = { port: 8888, token: 'only-main' };
 const headers = { 'Content-Type': 'text/event-stream; charset=utf-8' };
@@ -65,6 +66,74 @@ it('keeps repository DTOs valid after masking without losing short names or rout
 });
 const frame = (id: number, text: string) => 'id: ' + id + '\r\nevent: run.delta\r\ndata: ' +
   JSON.stringify({ type: 'run.delta', threadId: 't', runId: 'r', attempt: 1, id, text, createdAt: 0 }) + '\r\n\r\n';
+
+it('coalesces wakes during backoff and live reads, cancelling the old retry and replaying complete IDs', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  const controller = new AbortController();
+  const resumes = new EventTarget();
+  const wake = () => {
+    for (let i = 0; i < 10; i++) resumes.dispatchEvent(new Event('resume'));
+  };
+  const requests: string[] = [];
+  let active = 0;
+  let peak = 0;
+  const encode = (value: string) => new TextEncoder().encode(value);
+  const partial = encode(frame(5, '日本語'));
+  vi.stubGlobal('fetch', vi.fn(async (_, init) => {
+    requests.push(init.headers['Last-Event-ID']);
+    if (requests.length === 1) {
+      return new Response(partial.slice(0, partial.indexOf(0xe6) + 1), { headers });
+    }
+    const body = new ReadableStream({
+      start(stream) {
+        peak = Math.max(peak, ++active);
+        init.signal.addEventListener('abort', () => { active--; stream.error(new Error()); });
+        stream.enqueue(encode(frame(5, '日本語') + (requests.length > 2 ? frame(8, 'end') : '')));
+      },
+    });
+    return new Response(body, { headers });
+  }));
+  const ids: number[] = [];
+  const following = follow(() => endpoint, 't', 2, controller.signal, notice => {
+    if ('event' in notice) ids.push(notice.event.id);
+  }, resumes);
+  await vi.advanceTimersByTimeAsync(224);
+  expect(requests).toEqual(['2']);
+  wake();
+  await vi.advanceTimersByTimeAsync(226);
+  expect(requests).toEqual(['2', '2']);
+  expect(ids).toEqual([5]);
+  wake();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(requests).toEqual(['2', '2', '5']);
+  expect(ids).toEqual([5, 8]);
+  expect(peak).toBe(1);
+  controller.abort();
+  await following;
+  wake();
+  expect(active).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('jitters even capped retries through a long outage and cancels the last timer on unsubscribe', async () => {
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+  const fetch = vi.fn().mockRejectedValue(new Error());
+  vi.stubGlobal('fetch', fetch);
+  const controller = new AbortController();
+  const following = follow(() => endpoint, 't', 8, controller.signal, vi.fn());
+  for (const [index, wait] of [150, 300, 600, 1200, 2400, 4800, 5000, 10_000, 5000].entries()) {
+    await vi.advanceTimersByTimeAsync(wait - 1);
+    expect(fetch).toHaveBeenCalledTimes(index + 1);
+    if (index === 6) random.mockReturnValueOnce(0.99999);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(index + 2);
+  }
+  controller.abort();
+  await following;
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it('preserves split credential context through replay and bearer rotation on Core restart', async () => {
   const marker = 'SyntheticOnly_8F93B55C';
