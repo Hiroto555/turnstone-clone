@@ -1,0 +1,134 @@
+import { join } from 'node:path';
+import { expect, it, onTestFinished } from 'vitest';
+import { RuntimeStore, StaleLease } from '../src/index.js';
+import { database, profile, seed } from './fixtures.js';
+
+function setup() {
+  const dir = profile();
+  const path = join(dir, 'runtime.sqlite');
+  const store = new RuntimeStore(path);
+  const second = new RuntimeStore(path);
+  onTestFinished(() => { store.close(); second.close(); });
+  const db = database(dir);
+  const data = seed(store);
+  const root = store.startRun('run', data.input);
+  return { ...data, store, second, root, db };
+}
+
+it('refuses newer or nonempty unversioned DBs without migrating them', () => {
+  const dir = profile();
+  const db = database(dir);
+  db.exec('CREATE TABLE unexpected(id INTEGER)');
+  for (const version of [0, 2]) {
+    db.exec('PRAGMA user_version=' + version);
+    expect(() => new RuntimeStore(join(dir, 'runtime.sqlite'))).toThrow('unsupported_schema');
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: version });
+    expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([{ name: 'unexpected' }]);
+  }
+});
+
+it('fences every write by generation, owner and expiry, even on reuse of a worker ID', () => {
+  const { store, second, db, root, step, threadId } = setup();
+  const first = store.claim('worker')!;
+  expect(second.claim('worker')).toBeUndefined();
+  expect(second.reconcile()).toEqual({ recovered: 0, consumed: 0 });
+  expect(store.heartbeat(first).expiresAt).toBeGreaterThanOrEqual(first.expiresAt);
+  expect(() => store.complete({ ...first, owner: 'other' }, 'late')).toThrow(StaleLease);
+  db.exec('UPDATE leases SET heartbeat_at=0, expires_at=1');
+  expect(() => store.heartbeat(first)).toThrow(StaleLease);
+  expect(() => store.complete(first, 'expired')).toThrow(StaleLease);
+  expect(second.reconcile().recovered).toBe(1);
+  const current = second.claim('worker')!;
+  expect(current.attempt).toBe(first.attempt + 1);
+  const snapshot = second.getThread(threadId);
+  for (const write of [
+    () => store.delta(first, 'late'), () => store.heartbeat(first), () => store.complete(first, 'late'),
+    () => store.fail(first, 'error'), () => store.delegate(first, step), () => store.retry(first),
+  ]) expect(write).toThrow(StaleLease);
+  expect(second.getThread(threadId)).toEqual(snapshot);
+  expect(second.complete(current, 'ok').id).toBe(root.id);
+  expect(() => store.complete(current, 'again')).toThrow(StaleLease);
+  expect(store.getThread(threadId).messages.map(m => m.content)).toEqual([root.prompt, 'ok']);
+  expect(() => db.exec("UPDATE events SET payload='{}'")).toThrow('append-only');
+  expect(() => db.exec('DELETE FROM events')).toThrow('append-only');
+});
+
+it('keeps the parent waiting through a retry, another turn and an unconsumed terminal child', () => {
+  const { store, second, db, root, step, input, threadId } = setup();
+  const p = store.claim('parent')!;
+  const child = store.delegate(p, step);
+  const childLease = second.claim('child')!;
+  expect(childLease.runId).toBe(child.id);
+  expect(() => store.delegate(childLease, { ...step, childBotId: root.botId })).toThrow('conflict');
+  const other = store.startRun('other', input);
+  expect(store.complete(store.claim('other')!, 'independent').id).toBe(other.id);
+  db.exec('DELETE FROM leases');
+  expect(store.reconcile().recovered).toBe(1);
+  expect(store.getRun(root.id).status).toBe('waiting_for_child');
+  const retry = second.claim('child')!;
+  expect(retry.runId).toBe(child.id);
+  second.complete(retry, 'internal');
+  expect(() => store.fail(p, 'no_reply')).toThrow(StaleLease);
+  expect(store.getRun(root.id).status).toBe('waiting_for_child');
+  expect(store.claim('parent')).toBeUndefined();
+  expect(store.reconcile().consumed).toBe(1);
+  expect(second.reconcile().consumed).toBe(0);
+  const resumed = second.claim('parent')!;
+  expect(() => store.complete(p, 'late')).toThrow(StaleLease);
+  expect(second.delegate(resumed, step).id).toBe(child.id);
+  expect(() => second.delegate(resumed, { ...step, prompt: 'changed' })).toThrow('conflict');
+  second.complete(resumed, 'summary');
+  expect(store.getThread(threadId).delegations).toHaveLength(1);
+  expect(store.getThread(threadId).messages.map(m => m.content)).toEqual([input.prompt, input.prompt, 'independent', 'summary']);
+  expect(store.events(threadId).filter(e => e.type === 'run.status' && e.status === 'failed')).toEqual([]);
+});
+
+it.each(['failed', 'cancelled'])('consumes definitive child status %s exactly once', status => {
+  const { store, root, step } = setup();
+  const child = store.delegate(store.claim('p')!, step);
+  if (status === 'failed') store.fail(store.claim('c')!, 'auth_required');
+  else store.cancelRun('cancel', { runId: child.id });
+  expect(store.getRun(root.id).status).toBe('waiting_for_child');
+  expect(store.reconcile().consumed).toBe(1);
+  expect(store.reconcile().consumed).toBe(0);
+  expect(store.getRun(root.id)).toMatchObject({ status: 'failed', errorCode: 'child_' + status });
+});
+
+it('cancels a whole tree atomically and rejects late descendants', () => {
+  const { store, step, root, parent, threadId } = setup();
+  store.delegate(store.claim('p')!, step);
+  const third = store.createBot('third', { name: 'third', instructions: '', model: parent.model, provider: 'mock' });
+  store.delegate(store.claim('c')!, { ...step, childBotId: third.id });
+  const g = store.claim('grandchild')!;
+  store.cancelRun('stop', { runId: root.id });
+  store.cancelRun('again', { runId: root.id });
+  expect(() => store.complete(g, 'too late')).toThrow(StaleLease);
+  expect(store.reconcile().consumed).toBe(0);
+  const view = store.getThread(threadId);
+  expect(view.runs.map(r => r.status)).toEqual(['cancelled', 'cancelled', 'cancelled']);
+  expect(view.delegations.every(d => d.resolvedAt !== null)).toBe(true);
+  expect(store.events(threadId).filter(e => e.type === 'run.status' && e.status === 'cancelled')).toHaveLength(3);
+});
+
+it('rolls back the whole finalization if the final event cannot be appended', () => {
+  const { store, db, threadId } = setup();
+  const lease = store.claim('a')!;
+  const before = store.getThread(threadId);
+  db.exec(`CREATE TRIGGER stop BEFORE INSERT ON events WHEN NEW.type='run.status'
+    BEGIN SELECT RAISE(ABORT,'injected'); END`);
+  expect(() => store.complete(lease, 'final')).toThrow('injected');
+  expect(store.getThread(threadId)).toEqual(before);
+  db.exec('DROP TRIGGER stop');
+  expect(store.complete(lease, 'final').status).toBe('succeeded');
+});
+
+it('quarantines a broken chain instead of guessing which job to restart', () => {
+  const { store, step, db, root } = setup();
+  const child = store.delegate(store.claim('worker')!, step);
+  db.exec('DELETE FROM delegations');
+  expect(store.hasOrphans()).toBe(true);
+  expect(store.reconcile()).toEqual({ recovered: 0, consumed: 0 });
+  expect(store.claim('worker')).toBeUndefined();
+  expect(store.getRun(root.id).status).toBe('waiting_for_child');
+  expect(store.getRun(child.id).status).toBe('queued');
+});

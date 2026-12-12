@@ -1,0 +1,149 @@
+import { randomUUID } from 'node:crypto';
+import {
+  BrainResultSchema, BrainSnapshotSchema, RoutineSchema, TimestampSchema, http,
+  type ApiInput, type BrainScope, type BrainSnapshot, type BrainStore, type Routine, type Run,
+} from '@turnstone/shared';
+import { Catalog } from './catalog.js';
+import { RuntimeError, hash, mask } from './database.js';
+
+export interface DurableBrain extends BrainStore {
+  commit(input: ApiInput<'commitBrain'>, key?: string): ReturnType<BrainStore['commit']>;
+  acknowledge?(scope: BrainScope, key: string): Promise<void>;
+}
+
+function routine(row: Record<string, unknown>) {
+  return RoutineSchema.parse({
+    id: row.id, threadId: row.thread_id, childBotId: row.child_bot_id, repository: row.repository,
+    intervalMs: row.interval_ms, enabled: row.enabled === 1, nextRunAt: row.next_run_at,
+    lastSuccessAt: row.last_success_at,
+  });
+}
+
+function verifySnapshot(snapshot: BrainSnapshot, scope: BrainScope) {
+  if (hash(snapshot.scope) !== hash(scope) ||
+    snapshot.entries.some(entry => entry.markdown !== mask(entry.markdown))) throw new RuntimeError('conflict');
+}
+
+export class Services extends Catalog {
+  private routine(id: string) {
+    const row = this.get('SELECT * FROM routines WHERE id=?', id);
+    if (!row) throw new RuntimeError('not_found');
+    return routine(row);
+  }
+
+  listRoutines() {
+    return this.db.prepare('SELECT * FROM routines ORDER BY rowid').all().map(routine);
+  }
+
+  createRoutine(key: string, input: ApiInput<'createRoutine'>) {
+    const value = http.createRoutine.input.parse(input);
+    return this.once('createRoutine', key, hash(value), RoutineSchema, now => {
+      const id = randomUUID();
+      if (this.thread(value.threadId).botId === this.bot(value.childBotId).id ||
+        !Number.isSafeInteger(now + value.intervalMs)) throw new RuntimeError('invalid_request');
+      this.run('INSERT INTO routines VALUES (?,?,?,?,?,?,?,NULL)', id, value.threadId, value.childBotId,
+        value.repository, value.intervalMs, Number(value.enabled), now);
+      return this.routine(id);
+    });
+  }
+
+  setRoutineEnabled(key: string, input: ApiInput<'setRoutineEnabled'>) {
+    const value = http.setRoutineEnabled.input.parse(input);
+    return this.once('setRoutineEnabled', key, hash(value), RoutineSchema, now => {
+      this.run(`UPDATE routines SET enabled=?,next_run_at=? WHERE id=? AND enabled<>?`,
+        Number(value.enabled), now, value.routineId, Number(value.enabled));
+      return this.routine(value.routineId);
+    });
+  }
+
+  routineChild(run: Run) {
+    const row = this.get(`SELECT child_bot_id FROM routines JOIN routine_items
+      ON routines.id=routine_items.routine_id WHERE run_id=?`, run.id);
+    if (row) return { childBotId: String(row.child_bot_id), prompt: run.prompt, stepKey: 'review' };
+  }
+
+  readonly routines = {
+    due: (now: number) => this.db.prepare(
+      'SELECT * FROM routines WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,rowid',
+    ).all(now).map(routine),
+
+    claim: (r: Routine, next: number) => next > r.nextRunAt && this.run(
+      'UPDATE routines SET next_run_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
+      TimestampSchema.parse(next), r.id, r.nextRunAt,
+    ).changes === 1,
+
+    enqueue: (r: Routine, pr: number, prompt: string) => this.transaction(now => {
+      const current = this.routine(r.id);
+      if (!current.enabled || current.nextRunAt !== r.nextRunAt || current.repository !== r.repository ||
+        this.get('SELECT 1 FROM routine_items WHERE routine_id=? AND pr_number=?', r.id, pr)) return false;
+      const { threadId } = current;
+      const input = http.startRun.input.parse({ threadId, prompt });
+      const run = this.enqueue(threadId, this.thread(threadId).botId, null, input.prompt, now);
+      this.run('INSERT INTO routine_items VALUES (?,?,?)', r.id, pr, run.id);
+      return true;
+    }),
+
+    success: (r: Routine, now: number) => {
+      this.run('UPDATE routines SET last_success_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
+        TimestampSchema.parse(now), r.id, r.nextRunAt);
+    },
+
+    defer: (r: Routine, retryAt: number) => {
+      this.run('UPDATE routines SET next_run_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
+        TimestampSchema.parse(retryAt), r.id, r.nextRunAt);
+    },
+  };
+
+  private remember(snapshot: BrainSnapshot, now: number) {
+    this.run(`INSERT OR IGNORE INTO idempotency_keys VALUES ('brainBase', ?, ?, 'null', ?)`,
+      hash(snapshot), snapshot.digest, now);
+  }
+
+  async readBrain(brain: DurableBrain, scope: BrainScope) {
+    if (scope.kind === 'bot') this.bot(scope.botId);
+    const snapshot = BrainSnapshotSchema.parse(await brain.read(scope));
+    verifySnapshot(snapshot, scope);
+    this.transaction(now => this.remember(snapshot, now));
+    return snapshot;
+  }
+
+  private readonly committing = new Map<string, Promise<void>>();
+
+  async commitBrain(brain: DurableBrain, key: string, input: ApiInput<'commitBrain'>) {
+    const digest = hash(input);
+    const scope = input.base.scope;
+    while (this.committing.has(key)) await this.committing.get(key);
+    const cached = this.cached('commitBrain', key, digest, BrainResultSchema);
+    if (cached) {
+      await brain.acknowledge?.(scope, key).catch(() => {});
+      return cached;
+    }
+    if (input.changes.some(change => change.op === 'put' && mask(change.entry.markdown) !== change.entry.markdown))
+      throw new RuntimeError('invalid_request');
+    this.transaction(now => {
+      if (!this.get("SELECT 1 FROM idempotency_keys WHERE scope='brainBase' AND key=? AND request_hash=?",
+        hash(input.base), input.base.digest)) throw new RuntimeError('conflict');
+      // Reserve across scopes before touching files; the Brain journal handles crash retries.
+      this.run("INSERT OR IGNORE INTO idempotency_keys VALUES ('brainIntent', ?, ?, 'null', ?)", key, digest, now);
+      if (!this.get("SELECT 1 FROM idempotency_keys WHERE scope='brainIntent' AND key=? AND request_hash=?",
+        key, digest)) throw new RuntimeError('conflict');
+    });
+    const write = (async () => {
+      const result = BrainResultSchema.parse(await brain.commit(input, key));
+      verifySnapshot(result.snapshot, scope);
+      const value = this.once('commitBrain', key, digest, BrainResultSchema, now => {
+        this.remember(result.snapshot, now);
+        this.run("DELETE FROM idempotency_keys WHERE scope='brainIntent' AND key=?", key);
+        return result;
+      });
+      await brain.acknowledge?.(scope, key).catch(() => {});
+      return value;
+    })();
+    this.committing.set(key, write.then(() => {}, () => {}));
+    try {
+      return await write;
+    } finally {
+      this.committing.delete(key);
+    }
+  }
+}
