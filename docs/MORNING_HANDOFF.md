@@ -1,6 +1,6 @@
 # Turnstone 朝の引き継ぎ｜2026-12-13
 
-**03:44 JST に固定した Linux 検証対象**：[f6d02f18090d1eb09e21db623e8921bd8b8be4d2](https://github.com/Hiroto555/turnstone-clone/commit/f6d02f18090d1eb09e21db623e8921bd8b8be4d2)（#36 統合直後の main）。[計画 §6](../Turnstone-overnight-plan.md) に沿った途中記録で、朝の最終版や配布判定ではない。
+**04:07 JST に固定した Linux 検証対象**：[7935a09bd7f9ce88259af61b79ff6f1274c9adf4](https://github.com/Hiroto555/turnstone-clone/commit/7935a09bd7f9ce88259af61b79ff6f1274c9adf4)（[#44](https://github.com/Hiroto555/turnstone-clone/pull/44) 統合直後の main）。[計画 §6](../Turnstone-overnight-plan.md) に沿った途中記録で、配布判定ではない。
 
 **Linux で型検査・lint・全試験・ビルド・初回起動を確認。** 子の承認待ちで Core を強制終了しても、次の自動巡回後に残った親の回答は 1 件。GitHub とモデルは模擬応答。管理 macOS は別の SHA の記録で、Mac 実機・実認証・配布は未検証。
 
@@ -11,7 +11,7 @@ Git・nvm が使えるターミナルで、既存の作業を変更せずに検�
 ```sh
 git clone https://github.com/Hiroto555/turnstone-clone.git turnstone-morning
 cd turnstone-morning
-git switch --detach f6d02f18090d1eb09e21db623e8921bd8b8be4d2
+git switch --detach 7935a09bd7f9ce88259af61b79ff6f1274c9adf4
 nvm install && nvm use                 # .nvmrc: 22.24.0
 corepack enable
 pnpm --version                         # 10.34.10
@@ -46,19 +46,21 @@ Desktop の調査材料は対象リポジトリの **PR 番号・タイトル・
 
 ## 2. 実行結果と検証範囲
 
-### Linux｜f6d02f1（今回の再検証）
+### Linux｜7935a09（統合後の再検証）
 
-Ubuntu 22.04.5 x86_64、Node 22.24.0、pnpm 10.34.10、Electron 44.12.2、Playwright 1.65.0。上記 SHA の新規 detached worktree で開始し、既存の `node_modules`・ビルド成果物・アプリデータは使っていない。pnpm ストアは再利用した。以下は [CI](../.github/workflows/ci.yml) 相当のローカル実測値で、失敗・スキップは各テスト群とも 0。03:49 JST の終了時点でも main は同じ SHA だった。
+Ubuntu 22.04.5 x86_64、Node 22.24.0、pnpm 10.34.10、Electron 44.12.2、Playwright 1.65.0。上記 SHA の新規 detached worktree で開始し、既存の `node_modules`・ビルド成果物・アプリデータは使っていない。pnpm ストアは再利用した。04:12 JST の終了時にもリモートの main は同じ SHA だった。
+
+以下は [CI](../.github/workflows/ci.yml) 相当のローカル実測値で、失敗・スキップは各テスト群とも 0。統合前のローカル候補と Git ツリー（`0655e6cb4b938b3e97407ba19eee0e685ba530ff`）は同じだが、結果は統合後の main で取り直した。
 
 | 実行順（リポジトリ直下） | 結果 | 内訳・観測点 |
 |---|---|---|
 | `pnpm install --frozen-lockfile` | 成功 | ロックファイル変更なし |
 | `pnpm typecheck` | 成功 | パッケージの事前ビルド、型検査ともに成功 |
 | `pnpm lint` | 成功 | ESLint 警告 0 |
-| `pnpm test` | 33 ファイル、332/332 | 単体・結合の合算。shared 9/9、Brain 53/53、Core 78/78、Providers 135/135、Desktop 57/57 |
-| `pnpm test:chaos` | 8 ファイル、92/92 | **実装版 58**（runtime 15、fanout 10、Core 並列委任 3、操作台帳 1、Brain 12、routine 12、auth 5）＋**参照版 34**。参照版は製品の検証に数えない |
+| `pnpm test` | 36 ファイル、381/381 | 単体・結合の合算。shared 9、Brain 59、Core 91、Providers 159、Desktop 63 |
+| `pnpm test:chaos` | 9 ファイル、93/93 | **実装版 59**（runtime 15、SSE 1、fanout 10、Core 並列委任 3、操作台帳 1、Brain 12、routine 12、auth 5）＋**参照版 34**。参照版は製品の検証に数えない |
 | `pnpm build` | 成功 | 4 パッケージと Desktop の TypeScript・Vite ビルド。配布物の作成ではない |
-| `xvfb-run -a pnpm test:e2e` | 5 ファイル、14/14 | [委任](../tests/e2e/delegation.spec.ts) 4、[朝のデモ](../tests/e2e/morning-pr.spec.ts) 1、[定期実行](../tests/e2e/routines.spec.ts) 3、[接続設定](../tests/e2e/settings.spec.ts) 3、[ワークスペース](../tests/e2e/workspace.spec.ts) 3 |
+| `xvfb-run -a pnpm test:e2e` | 6 ファイル、15/15 | [委任](../tests/e2e/delegation.spec.ts) 4、[朝のデモ](../tests/e2e/morning-pr.spec.ts) 1、[復帰と承認](../tests/e2e/resume-approval.spec.ts) 1、[定期実行](../tests/e2e/routines.spec.ts) 3、[接続設定](../tests/e2e/settings.spec.ts) 3、[ワークスペース](../tests/e2e/workspace.spec.ts) 3 |
 | `pnpm desktop`（Xvfb） | 起動・終了を確認 | 空の設定ディレクトリで日本語の初期画面、左下「接続済み」、`runtime/runtime.sqlite` 作成、ウィンドウを閉じて終了コード 0 |
 
 Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus 接続エラーと Node の SQLite 実験機能警告が出た。OS の鍵保管庫が使えたという意味ではない。
@@ -67,13 +69,19 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 
 - **委任**：完了順が逆でも合流は 1 回／兄弟停止で親の回答なし／隔離された子自身の下書きを開く／3 回のクラッシュ後は自動再試行を止め、依頼の見直し・再承認で再送。
 - **朝のデモ**：§1 の復旧後、次の自動巡回でも親の回答は 1 件。模擬 GitHub は一覧・詳細・一覧の GET 計 3 回、模擬モデルは子と親の計 2 回。
-- **定期実行**：取消・拒否で送信なし／再走査しても親の回答だけ 1 件／委任中の SIGKILL 後に下書きと SSE の続きから復帰。
+- **復帰と承認**：子の承認待ちで連続する復帰通知を受けても、下書きは送信されず、子と親に各 1 回の承認が必要。
+- **定期実行**：取消・拒否で送信なし／自動指示を「あなた」と区別し再走査後も親の回答だけ 1 件／委任中の SIGKILL 後に下書きと SSE の続きから復帰。
 - **接続設定**：鍵のロック解除後に再取込不要／模擬ログインと再読込後の IPC 公開範囲／GitHub の取得は GET のみで本文を除外し、タイトル内の模擬秘密を非表示。
 - **ワークスペース**：復帰と再読込中の更新を重複なく反映／Bot・スレッド間で下書きを分離／共有・個別 Brain の保存と外部編集時の競合表示。
 
-### 修正前の記録（比較用）
+### Linux｜同じ 7935a09 での追加検証（Lead 共有、上表の件数外）
 
-[#35 統合直後の 527d700a92ad3955e656dbbe8c2d7631060942f6](https://github.com/Hiroto555/turnstone-clone/commit/527d700a92ad3955e656dbbe8c2d7631060942f6) では、一覧の境界が変動し続ける試験の模擬ストアに `generation` がなく、`claim` も旧仕様の `true` を返した。型検査は TS2741・TS2322、通常試験は期待した `invalid_response` の前に入力検証で失敗し 331/332。ビルド・カオス 92/92・E2E 14/14 が成功しても全検査合格ではない。
+- **実 Electron**：通常の二重起動を 16 回試し、追加の Core は起動しなかった。12 回の巡回で合成 PR 8 件に対し、回答は各 1 件だった。
+- **模擬 Codex で再現した未修正の問題**：[Nuphos #469](https://github.com/nuphos/nuphos/pull/469) のホスト停止後に子プロセスが残った事例を基に、異常終了直後の再起動を検証した。呼び出し元が異常終了しても旧処理が 400 ms 続くと、即時再起動後に書いた新しい試験値を旧処理が **15/15 回**上書きした。通常終了または切断時に旧処理を中止する対照条件では **0/10 回**だった。実 Codex への影響は未確認で、この SHA に修正は含まれない。
+
+### 以前の記録との違い
+
+[#41](https://github.com/Hiroto555/turnstone-clone/pull/41) は [f6d02f1](https://github.com/Hiroto555/turnstone-clone/commit/f6d02f18090d1eb09e21db623e8921bd8b8be4d2) の検証記録を追加した文書のみの変更。旧版の「未統合」3 件はいずれも今回の main に対策が入った。対応範囲は下表の #40・#42・#43 のとおり。#35 直後に型検査と通常試験 1 件が失敗した旧形式の模擬ストアも、#36 で修正済み。
 
 ### 管理 macOS｜別時点の検証記録（Lead 共有）
 
@@ -82,38 +90,52 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 ### 何が実物で、何を置き換えたか
 
 - **実プロセス・実データ**：[通常の再起動試験](../packages/core-runtime/test/restart.test.ts) と [カオス試験](../tests/chaos/README.md) は Node の SIGKILL、SQLite WAL、ループバック HTTP/SSE、Brain の実ファイルを対象とする。委任の確定前・確定直後・子の取得後・子の完了後・親の最終確定後で停止し、再入力なしで復旧と再起動後の重複を検査した。カオス試験の一部は時計を制御する。
-- **実 Electron、外部は模擬**：[Playwright](../tests/e2e/desktop.ts) は sandbox 有効の Electron、Renderer、IPC、Core を使用。[サービスの代替](../tests/e2e/providers.ts) と [偽 Codex](../tests/e2e/codex.mjs) で GitHub・OpenAI の HTTP 応答、鍵保管・クリップボード・確認ダイアログ・ブラウザ認証を模擬した。復帰通知も擬似発火。[429 と再開](../packages/providers/test/routines.test.ts) は模擬 HTTP での試験。
+- **実 Electron、外部は模擬**：[Playwright](../tests/e2e/desktop.ts) は sandbox 有効の Electron、Renderer、IPC、Core を使用。[サービスの代替](../tests/e2e/providers.ts) と [偽 Codex](../tests/e2e/codex.mjs) で GitHub・OpenAI の HTTP 応答、鍵保管・クリップボード・確認ダイアログ・ブラウザ認証を模擬した。復帰通知も擬似発火。[429 と再開](../packages/providers/test/routine-retry-after.test.ts) は模擬 HTTP での試験。
 - **未検証**：Mac 実機の起動・スリープ復帰・Keychain、公式 OAuth と実モデルの応答、実 GitHub の PR 取得、外部サービスへの書き込み、電源断、署名・公証・配布更新。単一配信の対象は SQLite と画面の**最終回答**で、外部 API の呼び出し・課金が必ず 1 回という保証ではない。
 
-### 統合した変更と限界（f6d02f1 時点）
+### 旧版で未統合だった巡回の 3 件
+
+| 旧版の問題 | 今回確認した動作 | 残る制限 |
+|---|---|---|
+| [#40](https://github.com/Hiroto555/turnstone-clone/pull/40) 監視の停止・再開と Reader 再生成で 429 の待機が短縮 | [通常予定と別に最長の期限を保存](../packages/providers/test/routine-retry-after.test.ts)。120 秒待ちで 1 秒後・期限 1 ms 前の追加 GET は 0。[Desktop](../apps/desktop/test/core.test.ts) でも Core 再起動後に別の監視・手動プレビューと期限を共有 | 同一プロファイル・同じ認証に限る。上限 24 時間。Reader 再生成後は壁時計に依存し、時計の前進で早まり、逆行で待ち過ぎる場合がある |
+| [#42](https://github.com/Hiroto555/turnstone-clone/pull/42) 詳細 404 で後続 PR が毎回止まる | [2 件目の詳細が 404 でも 1・3 件目を登録](../packages/providers/test/routine-detail.test.ts)。走査は未完了で成功時刻を進めず、再巡回で未登録の 2 件目だけを再取得 | 同じ走査で 2 回目の詳細 404 は権限喪失の可能性から停止。一覧の失敗・認証エラー・429・不正応答・取消も継続しない |
+| [#43](https://github.com/Hiroto555/turnstone-clone/pull/43) 時計を 24 時間戻すと通常予定が翌日に残る | [保存した基準時刻が未来の場合だけ](../packages/core-runtime/test/routine-clock.test.ts)、旧世代を無効化し、検出時から通常の間隔を取り直す。1 分間隔なら 1 分後。期限超過は復帰時に 1 回、停止中は 0 回 | 延期済み・基準不明の旧予定・接続の待機期限は補正しない。実機スリープではなく制御時計と実 SQLite による検証 |
+
+[保存先と移行の境界](../packages/core-runtime/README.md)：Desktop は Main が Vault ディレクトリに期限を保存し、Core に直接 Reader を渡す構成では SQLite を使う。旧 DB の予定は監視単位の下限として残すが、別の監視や手動取得との共有は復元できない。受信・保存前に失った制限応答も復元できない。
+
+### そのほかの統合結果と限界
 
 | PR | 確認できたこと | 限界 |
 |---|---|---|
+| [#34](https://github.com/Hiroto555/turnstone-clone/pull/34) | [チャットと配信履歴](../tests/e2e/routines.spec.ts) で手動と定期巡回を区別し、自動指示は折りたたむ。[再生・再起動後も実行元を保持](../packages/core-runtime/test/store.test.ts) し、通常会話の履歴には手動のやり取りだけを使う | 旧記録に PR 予約・手動開始の証拠がなければ「送信元不明」。本人の発言と推定しない |
+| [#37](https://github.com/Hiroto555/turnstone-clone/pull/37) | [実 HTTP・SQLite の SSE 試験](../tests/chaos/live-sse-resume.test.ts) で150 件の差分を含む履歴の再生中に新着を確定。最終回答の UTF-8 文字の途中で切断し、適用済みの `Last-Event-ID` から再開。保存・配信とも回答 1 件 | 同じサーバーへの再接続試験。製品変更や実回線障害の試験ではない |
+| [#38](https://github.com/Hiroto555/turnstone-clone/pull/38) | [子の承認待ちに復帰通知を 10 回](../tests/e2e/resume-approval.spec.ts)。同じ Core に 1 回だけ再接続し、親の下書き・子の承認待ちを維持。承認前のモデル送信 0 件 | 実 Electron への合成通知。OS の休止・復帰ではない |
+| [#39](https://github.com/Hiroto555/turnstone-clone/pull/39) | [Brain の保存中に SIGKILL](../packages/brain/test/crash.test.ts)。未公開と確認できる一時ファイルが残る場合、手動削除 A を戻さず、別項目 B の更新を一度だけ反映 | 同じ項目の編集は競合。公開後の第三の版や一時ファイルの差し替えで判定不能なら自動で上書きしない |
+| [#44](https://github.com/Hiroto555/turnstone-clone/pull/44) | [監視試験](../packages/brain/test/watch.test.ts) の初期読み取り完了後に編集し、最初の 1 秒で再読込・通知各 1 回、監視不能とリスナー例外の順序を確認 | [旧 CI のエラー回数不一致](https://github.com/Hiroto555/turnstone-clone/actions/runs/49012347977/job/150754399097) に対する試験だけの修正。定期タイマーを制御し、実ファイルは使用。任意の外部編集との競合解消ではない |
 | [#29](https://github.com/Hiroto555/turnstone-clone/pull/29) | [実 Core の並列委任](../tests/chaos/live-core-fanout.test.ts) は SIGKILL 後も 3 子を一度だけ合流。[MCP 操作台帳](../tests/chaos/live-operations.test.ts) は受理直後の停止で結果不明を `uncertain` に保ち、自動再送せず照会で確定 | [書き込みは既定で無効](../packages/core-runtime/README.md)。モデル送信とは別承認。受信側はローカル模擬 HTTP |
 | [#31](https://github.com/Hiroto555/turnstone-clone/pull/31) | [一覧のページ境界](../packages/providers/test/github.test.ts) を再読し、101・102・202 件から途中で 1 件減る場合に残りを回収。最大 3 走査・一覧計 1,000 リクエスト | 同一時点の一覧は保証しない。停止中に開閉した PR は open 一覧では回収できない |
 | [#32](https://github.com/Hiroto555/turnstone-clone/pull/32) | [朝の E2E](../tests/e2e/morning-pr.spec.ts) が親の回答と次回自動巡回後の状態を比較 | PR 登録後、子の承認待ちでの停止。走査途中の障害や実サービスは対象外 |
 | [#33](https://github.com/Hiroto555/turnstone-clone/pull/33) | [巡回復旧の調査](research/round4-routine-recovery.md) が遅延応答、待機期限、部分失敗、時計補正の再現条件を整理 | 1b873d6 基準の調査文書。対策案や追加試験は合格実績ではない |
-| [#35](https://github.com/Hiroto555/turnstone-clone/pull/35) | SQLite に走査世代を保存。[停止・再開の競合試験](../tests/chaos/live-routine.test.ts) で次回予定が同時刻でも旧世代の詳細・成功・制限応答による登録や時刻更新を拒否 | 発行済み GET を取り消す仕組みではなく、制限期限の永続化とも別 |
+| [#35](https://github.com/Hiroto555/turnstone-clone/pull/35) | SQLite に走査世代を保存。[停止・再開の競合試験](../tests/chaos/live-routine.test.ts) で次回予定が同時刻でも旧世代からの登録や成功時刻・通常予定の更新を拒否 | 発行済み GET は取り消さない。遅れて受け取った制限期限は #40 で別途保存 |
 | [#36](https://github.com/Hiroto555/turnstone-clone/pull/36) | [ページ境界試験の模擬ストア](../packages/providers/test/github.test.ts#L48-L65) を世代付きの巡回に合わせ、変動が続く場合の GET 9 回・成功記録 0 回・`invalid_response` を確認 | テスト用データのみの修正。本番の巡回処理や合格条件は変更なし |
-
-**未統合の課題**（#33 の再現記録。今回の実測値ではない）
-
-1. **429 の待機短縮**：監視停止・再開後に Reader も作り直すと、120 秒の待機が 1 秒に縮み得る。通常予定と制限期限を分け、再起動後も期限前の GET が 0 件か確認する。
-2. **詳細 404 で後続停止**：2 件目が毎回 404 だと 3 件目へ進めない。個別の失敗を記録し、他の未登録 PR を回収できるようにする。
-3. **時計の巻き戻し**：壁時計を 24 時間進めて走査後に戻すと、次回予定が約 24 時間先に残る。制限期限を縮めず通常予定だけを再計算できるか確認する。
 
 ## 3. OSS の事例から実装・回帰試験に反映したこと
 
-20 以上の OSS を扱う調査から、この SHA で実装側の試験まで確認できたものを抜粋した。調査中の提案や参照実装だけの合格は含めない。背景：[CLI・SSE](research/track1-agent-harness.md)／[永続実行](research/track2-durable-execution.md)／[Brain](research/track3-brain-files.md)／[認可](research/track4-electron-auth-mcp.md)／[常駐 Bot](research/track5-direct-clones-unknowns.md)／[複数委任と操作台帳](research/round3-multibot-mcp-packaging.md)。
+20 以上の OSS を扱う調査から、この SHA で実装側の試験まで確認できたものを抜粋した。調査中の提案や参照実装だけの合格は含めない。上流の試験をこちらで実行したという意味ではない。背景：[CLI・SSE](research/track1-agent-harness.md)／[永続実行](research/track2-durable-execution.md)／[Brain](research/track3-brain-files.md)／[認可](research/track4-electron-auth-mcp.md)／[常駐 Bot](research/track5-direct-clones-unknowns.md)／[複数委任と操作台帳](research/round3-multibot-mcp-packaging.md)／[巡回復旧](research/round4-routine-recovery.md)。
 
 | 上流の事例 | Turnstone で守る条件 | 合格した回帰試験 |
 |---|---|---|
-| [Orca #63880](https://github.com/stablyai/orca/pull/63880) 古い全文が削除を取り消す | 3-way マージと削除記録で、通知を逃した削除 A は復活させず更新 B を残す | [Brain](../tests/chaos/brain.contract.ts) の再起動・古い提案の再送 |
+| [Orca #63880](https://github.com/stablyai/orca/pull/63880) 古い全文が削除を取り消す | 3-way マージと削除記録で、通知を逃した削除 A は復活させず更新 B を残す | [Brain](../tests/chaos/brain.contract.ts) の再起動・再送、[保存前後と復旧中の強制終了](../packages/brain/test/crash.test.ts) |
+| [Logseq #6019](https://github.com/logseq/logseq/pull/6019) ファイル置換途中の削除通知 | 通知だけで削除と決めず、正本を読み直す | [置換と監視不能時の再走査](../packages/brain/test/watch.test.ts) |
+| [Orca #64508](https://github.com/stablyai/orca/pull/64508) 手動と定期が同時刻に衝突 | 実行元を時刻やモデルの役割から推測しない | [実行元の復元](../packages/core-runtime/test/store.test.ts) と [画面表示](../tests/e2e/routines.spec.ts)。同時起動自体の試験ではない |
+| [Octokit #740](https://github.com/octokit/plugin-throttling.js/commit/128ecb6b7c252789906300b29b0f98dd874b27cd)／[go-github #2635](https://github.com/google/go-github/commit/da244a46bd86e17b8f103b6ded6833359821d8e9) 制限中の再通信 | エラー種別だけでなく期限前の GET 数で判定。再起動をまたぐ保存は当方の追加要件 | [一覧・詳細の 429](../packages/providers/test/routine-retry-after.test.ts) と [別監視・手動取得](../apps/desktop/test/core.test.ts) |
+| [Nod #1931](https://github.com/n8n-io/nod/pull/1931) 読み取りと書き込みの再試行を区別 | 読み取りの欠落で登録済みの親まで再送しない。詳細 404 の継続上限は当方の判断 | [未登録だけを再取得し、2 回目の 404 で停止](../packages/providers/test/routine-detail.test.ts) |
+| systemd の [時計補正の差し戻し](https://github.com/systemd/systemd/pull/25083) と [再修正](https://github.com/systemd/systemd/commit/34c60f113e78db7554c5521e856265feb53f1096) | 未来の基準だけを補正し、休止中に過ぎた期限を捨てない | [時計の逆行・長時間停止・2 接続の競合](../packages/core-runtime/test/routine-clock.test.ts) |
 | [Orca #63517](https://github.com/stablyai/orca/pull/63517) 配達済みでも再起動後に子が動かない | 保存済みの委任とリースから再開。回答行と対応イベントは各 1 件 | [実 Core](../tests/chaos/live-runtime.test.ts) の 5 停止点、上記の Electron デモ |
 | [Orca #59210](https://github.com/stablyai/orca/pull/59210) 子の決着と親のターン終了が競合 | 待機と失敗を分離し、子の結果を一度だけ消費 | [親のターン終了](../tests/chaos/runtime.contract.ts) を子の作業中・確定後・消費後に挿入 |
 | [Codync #949](https://github.com/leepokai/Codync/pull/949) 引き受け中の停止が抜ける | 取得直後に取り消した実行の遅い完了・再試行を拒否 | [取得後の取消](../tests/chaos/runtime.contract.ts) |
 | [Goose #12632](https://github.com/aaif-goose/goose/pull/12632) 子の実行順、[Orca #56273](https://github.com/stablyai/orca/pull/56273) 返信管理の差し戻し | 子集合をまとめて確定し、旧 DB の未処理分も一度だけ合流 | [複数委任](../tests/chaos/live-fanout.test.ts) の移行・登録・合流中に SIGKILL。子は 0 または 3 件 |
-| [Goose #7834](https://github.com/aaif-goose/goose/pull/7834)／[LangGraph #9483](https://github.com/langchain-ai/langgraph/pull/9483) SSE 再接続 | 依頼を再投入せず、最後に適用した ID から購読 | [SSE](../tests/chaos/sse.contract.ts) の途中フレーム・502・EOF・再生中の追記、[画面再読込](../tests/e2e/workspace.spec.ts) |
+| [Goose #7834](https://github.com/aaif-goose/goose/pull/7834)／[LangGraph #9483](https://github.com/langchain-ai/langgraph/pull/9483) SSE 再接続 | 依頼を再投入せず、最後に適用した ID から購読 | [SSE](../tests/chaos/sse.contract.ts) の途中フレーム・502・EOF・再生中の追記、[UTF-8 途中での切断](../tests/chaos/live-sse-resume.test.ts)、[復帰通知の連続発火](../tests/e2e/resume-approval.spec.ts)、[画面再読込](../tests/e2e/workspace.spec.ts) |
 | [Nod #1994](https://github.com/n8n-io/nod/pull/1994) 予定の承認が将来の操作許可になる | 予定保存と実行許可を分離。子・再試行・親ごとに承認 | [実行権限](../packages/core-runtime/test/worker.test.ts) と [親の拒否](../tests/chaos/live-routine.test.ts) |
 | [Nuphos #2506](https://github.com/nuphos/nuphos/commit/0fcd8fc5644f6b0037b4692d3365098dd739ad6b) 切替前の応答を破棄／[Orca #55636](https://github.com/stablyai/orca/pull/55636) 停止済みの処理が再開する問題 | 旧世代の応答を捨て、新しい走査は止めない | [停止・再開の競合](../tests/chaos/live-routine.test.ts) で、同じ次回予定でも新しい走査だけが PR を登録 |
 | [Rakazo #8604](https://github.com/elie222/rakazo/pull/8604) 古い質問の再混入／[Nuphos #5419](https://github.com/nuphos/nuphos/pull/5419) 再開時の全履歴取得 | PR の依頼を過去の会話から分離。通常会話の再開は直近の確定分に限り、保存履歴は切り捨てない | [定期実行・履歴](../tests/chaos/live-routine.test.ts) と [入力の分離](../tests/e2e/routines.spec.ts) |
@@ -134,9 +156,9 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 
 **次の優先順**
 
-1. §2 の未統合課題は 429 の期限保持から着手し、再起動前後の HTTP 回数で検証する。
+1. 模擬環境で、詳細 404 が複数続く場合の回収方法と、Reader 再生成時に時計が進んだ場合の待機方針を決める。
 2. Mac 実機で §1 と上の認証・再起動・解除を確認し、OS・CPU・CLI 版と各結果だけを記録する。
 3. スリープ復帰と子の承認待ちを組み合わせ、再接続後の下書き・重複・再承認を実機で確認する。
 4. 別途許可を得た場合のみ、読み取り専用 GitHub と実モデルの疎通を分けて確認する。料金・送信対象を確認するまで実行しない。
 
-**朝の最終更新**：`git fetch origin main` → `git worktree add --detach ../turnstone-final origin/main` → 新しい作業ツリーで `git rev-parse HEAD` と `git status --short` を確認。§1 の Node・pnpm を使い §2 を上から再実行する。終了時に `git ls-remote origin refs/heads/main` と照合し、時刻・冒頭と起動例の SHA・各件数（参照版は分離）・実機結果・未検証事項を一緒に更新する。先端が動いたら結果を流用せず旧 SHA の記録として残す。失敗時はコマンド・試験名・再現条件を残し、試験を削除・緩和しない。
+**朝の最終更新**：`git fetch origin main` → `git worktree add --detach ../turnstone-final-$(date +%s) origin/main` → 新しい作業ツリーで `git rev-parse HEAD` と `git status --short` を確認。§1 の Node・pnpm を使い §2 を上から再実行する。終了時に `git ls-remote origin refs/heads/main` と照合し、時刻・冒頭と起動例の SHA・各件数（参照版は分離）・実機結果・未検証事項を一緒に更新する。先端が動いたら結果を流用せず旧 SHA の記録として残す。失敗時はコマンド・試験名・再現条件を残し、試験を削除・緩和しない。
