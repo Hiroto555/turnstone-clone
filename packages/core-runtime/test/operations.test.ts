@@ -52,6 +52,26 @@ it('requires a live attempt and one-shot approval, not just an authorized model'
   }
 });
 
+it('reschedules excess writes before approval when all sandbox slots are busy', async () => {
+  let release!: (result: boolean) => void;
+  const gate = new Promise<boolean>(resolve => { release = resolve; });
+  const approve = vi.fn(() => gate);
+  const send = vi.fn(async () => ({ content: [], structuredContent: { externalRef: receipt.externalRef } }));
+  const mcp = registration(send, approve);
+  mcp.planWrite = run => ({ tool: 'schedule', arguments: { title: run.id } });
+  const { store } = await serve({ mcp, concurrency: 9 });
+  const { input } = seed(store);
+  const runs = Array.from({ length: 9 }, (_, i) => store.startRun('write-' + i, input));
+  const last = runs.at(-1)!;
+  await expect.poll(() => approve.mock.calls.length).toBe(8);
+  expect(store.getRun(last.id)).toMatchObject({ status: 'queued' });
+  expect(store.getOperation(operationId(last.id, 'write'))).toBeUndefined();
+  release(true);
+  await expect.poll(() => runs.every(run => store.getRun(run.id).status === 'succeeded')).toBe(true);
+  expect(send).toHaveBeenCalledTimes(9);
+  expect(approve).toHaveBeenCalledTimes(9);
+});
+
 it('keeps a committed receipt successful when the deadline interrupts MCP cleanup', async () => {
   const send = vi.fn(async () => ({ content: [], structuredContent: { externalRef: receipt.externalRef } }));
   const cleanup = vi.fn(() => new Promise<Response>(() => {}));

@@ -80,6 +80,8 @@ function extract(reply: Record<string, unknown>, fields: Fields, secrets: readon
   return dto(fields, reply.structuredContent, secrets);
 }
 
+const maxActive = 8;
+
 /** One immutable trusted registration per host connection. Revoke on disconnect or config change. */
 export class McpSandbox {
   readonly #options: McpOptions;
@@ -109,7 +111,7 @@ export class McpSandbox {
   }
 
   private async limited<T>(signal: AbortSignal, task: (active: AbortSignal) => Promise<T>): Promise<T> {
-    if (this.#active >= 8) throw new ProviderError('unavailable');
+    if (this.#active >= maxActive) throw new ProviderError('unavailable');
     const deadline = AbortSignal.timeout(this.#options.timeoutMs ?? 30_000);
     const active = AbortSignal.any([signal, this.#closed.signal, deadline]);
     this.#active++;
@@ -170,7 +172,9 @@ export class McpSandbox {
     });
   }
 
-  async approveAndWrite(request: McpWrite, signal: AbortSignal): Promise<Operation> {
+  async approveAndWrite(request: McpWrite, signal: AbortSignal): Promise<Operation | 'busy'> {
+    // Only pre-approval capacity pressure is safe to reschedule.
+    if (this.#active >= maxActive) return 'busy';
     const grant = await this.requestApproval(request, signal);
     return this.write(request, grant, signal);
   }

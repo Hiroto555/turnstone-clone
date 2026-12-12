@@ -285,14 +285,19 @@ export class Worker {
       if (this.mcp && !(run.parentRunId && this.store.routineChild(this.store.getRun(run.parentRunId)))) {
         const plan = this.mcp.planWrite(Object.freeze(run));
         if (plan) {
+          let operation;
           try {
-            const operation = await this.mcp.sandbox.approveAndWrite({
+            operation = await this.mcp.sandbox.approveAndWrite({
               tool: plan.tool, arguments: plan.arguments, operationId: id, runId: run.id, attempt: lease.attempt,
             }, signal);
-            if (operation.state === 'confirmed') return { type: 'done', text: 'confirmed' };
           } catch {
             signal.throwIfAborted();
           }
+          if (operation === 'busy') {
+            await this.write(() => this.store.retry(lease, 250), signal);
+            return;
+          }
+          if (operation?.state === 'confirmed') return { type: 'done', text: 'confirmed' };
           await this.write(() => this.store.fail(lease, 'delivery_failed'), signal);
           return;
         }

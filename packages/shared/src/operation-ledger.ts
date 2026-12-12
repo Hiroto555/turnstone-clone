@@ -37,7 +37,7 @@ export interface McpRegistration {
   knownSecrets(): readonly string[];
   planWrite(run: Readonly<Run>): McpCall | undefined;
   sandbox(bindings: McpBindings): {
-    approveAndWrite(request: McpWrite, signal: AbortSignal): Promise<Operation>;
+    approveAndWrite(request: McpWrite, signal: AbortSignal): Promise<Operation | 'busy'>;
     close(): Promise<void>;
   };
 }
