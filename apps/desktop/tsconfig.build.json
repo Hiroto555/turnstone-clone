@@ -3,10 +3,12 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist",
+    "allowJs": true,
     "declaration": false
   },
   "include": [
     "src/main.ts",
+    "src/core.mjs",
     "src/preload.cts"
   ],
   "exclude": [

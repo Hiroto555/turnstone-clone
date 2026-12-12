@@ -1,0 +1,116 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { SafeStorage } from 'electron';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Auth, Vault } from '../src/auth.js';
+
+let directory: string;
+beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'vault-')); });
+afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
+
+function fixture() {
+  const key = 'sk-' + 'fixture'.repeat(4);
+  const storage = {
+    isEncryptionAvailable: vi.fn(() => true),
+    getSelectedStorageBackend: vi.fn(() => 'kwallet'),
+    encryptString: vi.fn((value: string) => Buffer.from(value).reverse()),
+    decryptString: vi.fn((buffer: Buffer) => buffer.reverse().toString()),
+  } as unknown as SafeStorage;
+  const native = {
+    confirm: vi.fn().mockResolvedValue(true), readText: vi.fn().mockResolvedValue(key),
+    clear: vi.fn(), openExternal: vi.fn().mockResolvedValue(undefined),
+  };
+  const vault = new Vault(directory, storage, 'linux');
+  const auth = new Auth(vault, directory, native);
+  return { storage, native, key, vault, auth };
+}
+
+it('limits the UI preview without truncating scheduled scans', async () => {
+  const { vault, native } = fixture();
+  class GitHubPullRequestReader {
+    async *listOpen(repository: string) {
+      for (let number = 1; number <= 1001; number++) {
+        yield { repository, number, title: 'Title', body: 'private', author: 'A', createdAt: 1, updatedAt: 2 };
+      }
+    }
+    get = vi.fn();
+  }
+  const auth = new Auth(vault, directory, native, async () => ({
+    CodexProvider: vi.fn() as never, GitHubPullRequestReader,
+  }));
+  expect(await auth.listPullRequests('a/b')).toHaveLength(1000);
+  const results = [];
+  for await (const pr of auth.listOpen('a/b', new AbortController().signal)) results.push(pr);
+  expect(results).toHaveLength(1001);
+  expect(results.at(-1)?.body).toBe('');
+});
+
+it.each(['unknown', 'basic_text', 'disabled'] as const)('refuses %s before reading clipboard', async backend => {
+  const { storage, native, auth } = fixture();
+  if (backend === 'disabled') vi.mocked(storage.isEncryptionAvailable).mockReturnValue(false);
+  else vi.mocked(storage.getSelectedStorageBackend).mockReturnValue(backend);
+  expect(await auth.status('openai')).toEqual({ provider: 'openai', status: 'unavailable' });
+  await expect(auth.signIn('openai')).rejects.toThrow();
+  expect(native.readText).not.toHaveBeenCalled();
+  expect(storage.encryptString).not.toHaveBeenCalled();
+  expect(readdirSync(directory)).toEqual([]);
+});
+
+it('requires native consent and returns only status, persists ciphertext, respects a locked record', async () => {
+  const { storage, native, auth, key } = fixture();
+  native.confirm.mockResolvedValueOnce(false);
+  expect(await auth.signIn('openai')).toEqual({ provider: 'openai', status: 'signed_out' });
+  expect(native.readText).not.toHaveBeenCalled();
+  expect(await auth.signIn('openai')).toEqual({ provider: 'openai', status: 'ready' });
+  expect(native.clear).toHaveBeenCalledOnce();
+  const file = join(directory, 'openai.bin');
+  const ciphertext = readFileSync(file);
+  expect(ciphertext.toString()).not.toContain(key);
+  expect(new Vault(directory, storage, 'linux').read('openai')).toBe(key);
+  vi.mocked(storage.decryptString).mockImplementation(() => { throw new Error('locked'); });
+  await expect(auth.signIn('openai')).rejects.toThrow();
+  expect(readFileSync(file)).toEqual(ciphertext);
+  expect(await auth.status('openai')).toMatchObject({ status: 'unavailable' });
+  expect(await auth.signOut('openai')).toMatchObject({ status: 'signed_out' });
+  expect(readdirSync(directory)).toEqual([]);
+});
+
+it('does not import a late clipboard result after sign-out', async () => {
+  const { native, auth, key, vault } = fixture();
+  let resolve!: (key: string) => void;
+  native.readText.mockReturnValueOnce(new Promise<string>(ok => { resolve = ok; }));
+  const pending = auth.signIn('openai');
+  await vi.waitFor(() => expect(native.readText).toHaveBeenCalledOnce());
+  await auth.signOut('openai');
+  resolve(key);
+  await expect(pending).rejects.toThrow();
+  expect(vault.read('openai')).toBeNull();
+  expect(native.clear).not.toHaveBeenCalled();
+});
+
+it('delegates OAuth to a single Codex client, confines browser opens and propagates expiry', async () => {
+  const { vault, native } = fixture();
+  const provider = 'chatgpt' as const;
+  let target = 'https://auth.openai.com.evil.example/oauth/authorize';
+  class CodexProvider {
+    constructor(private config: { openExternal(value: string): Promise<void> }) {}
+    async status() { return { provider, status: 'reauth_required' as const }; }
+    async signIn() {
+      await this.config.openExternal(target);
+      return { provider, status: 'ready' as const };
+    }
+    async signOut() { return { provider, status: 'signed_out' as const }; }
+  }
+  const auth = new Auth(vault, directory, native, async () => ({
+    CodexProvider, GitHubPullRequestReader: vi.fn() as never,
+  }));
+  expect(await auth.status(provider)).toMatchObject({ status: 'reauth_required' });
+  await expect(auth.signIn(provider)).rejects.toThrow();
+  expect(native.openExternal).not.toHaveBeenCalled();
+  target = 'https://auth.openai.com/oauth/authorize?state=private';
+  expect(await auth.signIn(provider)).toEqual({ provider, status: 'ready' });
+  expect(native.openExternal).toHaveBeenCalledExactlyOnceWith(target);
+  expect(await auth.signOut(provider)).toMatchObject({ status: 'signed_out' });
+  expect(native.readText).not.toHaveBeenCalled();
+});

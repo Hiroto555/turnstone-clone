@@ -1,0 +1,100 @@
+import type { Bot, Run, RuntimeEvent } from '@turnstone/shared';
+import { renderToStaticMarkup as render } from 'react-dom/server';
+import { expect, it, vi } from 'vitest';
+import { Conflicts, diff } from '../src/Brain.js';
+import { Chat, Tree } from '../src/Chat.js';
+import { Approval } from '../src/elements.js';
+import { ProviderCard } from '../src/Settings.js';
+import { PullList, Routines } from '../src/Routines.js';
+import { type Conversation, updateThread } from '../src/thread.js';
+import type { WorkspaceBridge } from '../src/bridge.js';
+
+const parent: Bot = { id: 'a', name: 'Parent', instructions: 'help', model: 'mock', provider: 'mock', createdAt: 0 };
+const child = { ...parent, id: 'b', name: 'Child' };
+const bots = [parent, child];
+const run: Run = {
+  threadId: 't', id: 'r', botId: 'a', parentRunId: null, attempt: 1, status: 'running',
+  createdAt: 2, updatedAt: 4, availableAt: 2, prompt: 'review', result: null, errorCode: null,
+};
+const thread: Conversation = {
+  thread: { id: 't', botId: 'a', createdAt: 1 }, messages: [], runs: [run], delegations: [],
+  drafts: new Map(), cursor: 3,
+};
+const delta = { type: 'run.delta', threadId: 't', runId: 'r', id: 5, attempt: 1, text: 'old', createdAt: 3 } as const;
+const final: RuntimeEvent = {
+  type: 'message.created', id: 18, threadId: 't', runId: 'r', createdAt: 20,
+  message: { id: 'm', threadId: 't', runId: 'r', content: 'resolved once', role: 'assistant', createdAt: 20 },
+};
+const api = {} as WorkspaceBridge;
+
+it('resumes with gaps, isolates thread and attempt, replaces the preview with one durable answer', () => {
+  let state = updateThread(thread, delta);
+  expect(updateThread(state, delta)).toBe(state);
+  expect(updateThread(state, { ...delta, id: 6, threadId: 'other' })).toBe(state);
+  state = updateThread(state, { ...delta, id: 8, text: ' text' });
+  expect(state.drafts.get('r')?.text).toBe('old text');
+  state = updateThread(state, { ...delta, id: 9, attempt: 2, text: 'live preview' });
+  state = updateThread(state, { ...delta, id: 10 });
+  expect(state.cursor).toBe(10);
+  const chat = () => render(<Chat api={api} thread={state} bot={parent} bots={bots}/>);
+  expect(chat()).toContain('live preview');
+  expect(chat()).not.toContain('old text');
+  state = updateThread(updateThread(state, final), { ...final, id: 19 });
+  expect(chat()).not.toContain('live preview');
+  expect(chat().match(/resolved once/g)).toHaveLength(1);
+  expect(state.drafts.size).toBe(0);
+  expect(state.cursor).toBe(19);
+});
+
+it('keeps a waiting parent distinct from its child until resolution, including failure', () => {
+  const status = { threadId: 't', type: 'run.status', id: 6, runId: 'r',
+    createdAt: 4, errorCode: null, status: 'waiting_for_child' } as const;
+  const delegation = { parentRunId: 'r', childRunId: 'c', stepKey: 'survey', createdAt: 5, resolvedAt: null };
+  let state = updateThread({ ...thread, runs: [run, { ...run, id: 'c', botId: 'b', parentRunId: 'r' }] }, status);
+  state = updateThread(state, { ...status, type: 'delegation.created', id: 7, delegation });
+  const tree = () => render(<Tree thread={state} bots={bots} cancel={vi.fn()}/>);
+  expect(tree()).toMatch(/Parent.*waiting_for_child.*Child.*survey.*running/);
+  expect(tree()).not.toContain('failed');
+  state = updateThread(state, { ...status, runId: 'c', id: 10, status: 'succeeded' });
+  expect(tree()).toMatch(/waiting_for_child.*completed/);
+  state = updateThread(state, { ...status, type: 'delegation.resolved', id: 11,
+    delegation: { ...delegation, resolvedAt: 10 } });
+  expect(state.delegations).toHaveLength(1);
+  state = updateThread(state, { ...status, id: 13, status: 'failed', errorCode: 'auth_required' });
+  expect(tree()).toMatch(/failed.*再認証/);
+});
+
+it('shows a bounded approval before side effects; PR markup is inert and body is not displayed', () => {
+  const accept = vi.fn();
+  const dialog = render(<Approval title="PR" detail="review this" accept={accept} close={vi.fn()}/>);
+  expect(accept).not.toHaveBeenCalled();
+  expect(dialog).toMatch(/review this.*キャンセル.*承認して実行/);
+  const list = render(<PullList pulls={[{ number: 47, repository: 'owner/repo', author: 'bob',
+    title: '<script>test</script>', body: 'not for display', createdAt: 5, updatedAt: 7 }]}/>);
+  expect(list).toContain('&lt;script&gt;');
+  expect(list).not.toMatch(/<script>|not for display/);
+  const panel = render(<Routines api={api} thread={updateThread(thread, final)} bots={bots} openChat={vi.fn()}/>);
+  expect(panel).toMatch(/読み取り専用.*デモ実行.*Child.*配信履歴.*resolved once/);
+});
+
+it('uses stable Brain IDs for edits and shows a recoverable draft instead of resurrecting a deletion', () => {
+  const draft = [{ id: 'x', markdown: 'edited' }, { id: 'z', markdown: 'same' }];
+  expect(diff([{ id: 'x', markdown: 'before' }, { id: 'y', markdown: 'delete' }, draft[1]!], draft))
+    .toEqual([{ op: 'delete', id: 'y' }, { op: 'put', entry: draft[0] }]);
+  const banner = render(<Conflicts draft={draft} result={{
+    snapshot: { scope: { kind: 'shared' }, digest: 'a'.repeat(64), entries: [], tombstones: [], version: 1, revision: 2 },
+    conflicts: [{ id: 'x', reason: 'deleted' }, { id: 'y', reason: 'concurrent_edit' }],
+  }}/>);
+  expect(banner).toMatch(/role="alert".*削除済み.*edited.*同時編集/);
+});
+
+it('offers reauthentication, cancellation and secure import without a key or code field', () => {
+  const common = { busy: false, failed: false, action: vi.fn() };
+  const expired = render(<ProviderCard {...common} auth={{ provider: 'chatgpt', status: 'reauth_required' }}/>);
+  expect(expired).toContain('再ログイン');
+  const pending = render(<ProviderCard {...common} busy auth={{ provider: 'chatgpt', status: 'signed_out' }}/>);
+  expect(pending).toContain('キャンセル');
+  const apiKey = render(<ProviderCard {...common} auth={{ provider: 'openai', status: 'signed_out' }}/>);
+  expect(apiKey).toContain('安全に取り込む');
+  expect(expired + pending + apiKey).not.toMatch(/<input|<textarea/);
+});
