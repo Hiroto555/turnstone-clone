@@ -59,6 +59,63 @@ it.each([
   if (mode === 'expired') expect((await provider.status()).status).toBe('reauth_required');
 });
 
+it.each(['early128', 'early129', 'earlyBytes', 'oversizeUtf8', 'partialUtf8', 'stringId', 'reverse'])(
+  'bounds pre-response notifications and rejects bad framing or IDs (%s)', async mode => {
+    const { provider } = await fixture(mode);
+    const events = await collect(provider);
+    expect(events).toEqual(mode === 'early128'
+      ? [{ type: 'delta', text: '東京' }, { type: 'done', text: '東京' }]
+      : [{ type: 'error', code: mode === 'reverse' ? 'unavailable' : 'invalid_response' }]);
+    expect((await provider.status()).status).toBe('ready');
+  });
+
+it.each([false, true])('drains 32 MiB of stderr during a blocked write and early stdin close (abort: %s)', async abort => {
+  const { options, provider } = await fixture('flood');
+  const controller = new AbortController();
+  const uncaught = vi.fn();
+  process.on('uncaughtExceptionMonitor', uncaught);
+  try {
+    const stream = provider.stream({
+      runId: 'r', model: 'chosen', messages: [{ role: 'user', content: '\0'.repeat(240_000) }],
+    }, controller.signal);
+    const terminal = stream.next();
+    await vi.waitFor(async () => {
+      expect(await readFile(join(options.codexHome, 'closed'), 'utf8')).toBe('closed');
+    }, { interval: 5, timeout: 5000 });
+    if (abort) controller.abort();
+    expect(await terminal).toEqual({ done: false, value: {
+      type: 'error', code: abort ? 'cancelled' : 'unavailable',
+    } });
+    expect((await stream.next()).done).toBe(true);
+    expect((await provider.status()).status).toBe('ready');
+    expect(uncaught).not.toHaveBeenCalled();
+  } finally {
+    controller.abort();
+    await provider.drain();
+    process.off('uncaughtExceptionMonitor', uncaught);
+  }
+}, 10_000);
+
+it.each([
+  ['rpcQuota', { code: 'rate_limit', retryAfterMs: 12_345 }],
+  ['taggedQuota', { code: 'rate_limit', retryAfterMs: 86_400_000 }],
+  ['turnQuota', { code: 'rate_limit', retryAfterMs: 12_345 }],
+  ['badDelay', { code: 'rate_limit' }],
+  ['oversizedInput', { code: 'invalid_response' }],
+  ['disconnect', { code: 'unavailable' }],
+  ['partialQuota', { code: 'rate_limit' }],
+  ['partialDisconnect', { code: 'unavailable' }],
+  ['partialCancel', { code: 'cancelled' }],
+] as const)('classifies %s without resending a turn or exposing raw errors', async (mode, error) => {
+  const { provider, capture } = await fixture(mode);
+  const events = await collect(provider);
+  expect(events).toEqual([
+    ...(mode.startsWith('partial') ? [{ type: 'delta', text: 'partial' }] : []),
+    { type: 'error', ...error },
+  ]);
+  expect((await capture()).match(/"turn\/start"/g)).toHaveLength(1);
+});
+
 it('drains an aborted CLI before runtime shutdown resolves', async () => {
   const { options, provider } = await fixture('pause');
   const c = new AbortController();
@@ -184,6 +241,16 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     if (mode !== 'hang-login') event('account/login/completed', {loginId:'l',success:true});
     return;
   }
+  if (method === 'thread/start' && mode === 'flood') {
+    process.stdin.once('data', () => {
+      process.stdin.pause();
+      setInterval(() => {}, 1000);
+      process.stderr.write('PRIVATE!'.repeat(4 * 1024 * 1024), () => {
+        fs.closeSync(0);
+        fs.writeFileSync('closed', 'closed');
+      });
+    });
+  }
   if (method === 'thread/start') return reply({thread:{id:'t'}});
   if (method !== 'turn/start') return reply({});
   if (mode === 'hang') {
@@ -192,10 +259,34 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     return;
   }
   if (mode === 'oversize') return process.stdout.write('x'.repeat(4000001));
+  if (mode === 'oversizeUtf8') return process.stdout.write('🚀'.repeat(1000001));
+  if (mode === 'partialUtf8') return process.stdout.end(Buffer.from('🚀').subarray(0,3), () => process.exit(0));
+  if (mode === 'stringId') return send({id:String(id),result:{turn:{id:'v'}}});
+  if (mode === 'reverse') return send({id:String(id),method:'item/commandExecution/requestApproval',params:{}});
+  if (mode === 'earlyBytes') {
+    for (let i=0;i<2;i++) event('ignored', {data:'🚀'.repeat(510000)});
+  }
+  if (mode === 'early128' || mode === 'early129') {
+    // One more notification immediately precedes the reply below.
+    for (let i=1;i<Number(mode.slice(5));i++) event('ignored', {});
+  }
   if (mode === 'truncated') return process.stdout.end('{"method":', () => process.exit(0));
   if (mode === 'approval') return send({method:'item/commandExecution/requestApproval',id:96,params:{}});
+  if (mode === 'taggedQuota') return send({id, error:{code:-32000, data:{
+    codexErrorInfo:{usageLimitExceeded:{retryAfterMs:Number.MAX_SAFE_INTEGER}}}}});
+  if (mode === 'rpcQuota' || mode === 'oversizedInput') {
+    return send({id, error:{code:-32602, message:'private: compaction failed, input too long',
+      data:{codexErrorInfo:mode === 'rpcQuota' ? 'usageLimitExceeded' : 'contextWindowExceeded',retryAfterMs:12345}}});
+  }
   event('item/agentMessage/delta', {...ids, turnId:'stale',delta:'stale'});
   reply({turn:{id:'v'}});
+  if (['turnQuota','badDelay','disconnect','partialQuota','partialDisconnect','partialCancel'].includes(mode)) {
+    if (mode.startsWith('partial')) event('item/agentMessage/delta', {...ids, delta:'partial'});
+    const error = {message:'private', retryAfterMs:mode === 'badDelay' ? '12345' : 12345,
+      codexErrorInfo:mode.toLowerCase().endsWith('disconnect') ? 'responseStreamDisconnected' : 'rateLimitExceeded'};
+    const status = mode === 'partialCancel' ? 'interrupted' : 'failed';
+    return event('turn/completed', {threadId:'t',turn:{id:'v',status,error}});
+  }
   if (mode === 'wrapper') {
     require('node:child_process').spawn(process.execPath, ['-e',
       "process.on('SIGTERM', () => {}); setInterval(() => require('node:fs').appendFileSync('writes', 'x'), 10)"

@@ -1,6 +1,7 @@
 import type { Provider, ProviderRequest } from '@turnstone/shared';
 import { expect, it, vi } from 'vitest';
 import { HISTORY_LIMIT, MockProvider, OpenAIProvider, portableRequest, ProviderEventSchema } from '../src/index.js';
+import { lines } from '../src/http.js';
 
 const input: ProviderRequest = {
   runId: 'run', model: 'model', messages: [{ role: 'user', content: '東京' }],
@@ -14,6 +15,41 @@ const apiKey = async () => 'test-key';
 const headers = { 'Content-Type': 'text/event-stream; charset=utf-8' };
 const delta = ': ping\r\nevent: response.output_text.delta\r\ndata: {"type":"response.output_text.delta",\r\ndata: "delta":"配列[0]"}\r\n\r\n';
 const completed = 'data: {"type":"response.completed","response":{"status":"completed"}}\n\n';
+
+it('preserves emoji, CRLF and the following JSON line at every byte boundary', async () => {
+  const records = ['{"text":"🚀"}', '{"next":"東京"}'];
+  const data = Buffer.from(records.join('\r\n') + '\n');
+  for (let i = 0; i <= data.length; i++) {
+    const frames = lines((async function* () {
+      yield data.subarray(0, i);
+      yield data.subarray(i);
+    })());
+    for (const value of records) expect(await frames.next()).toEqual({ done: false, value });
+    await frames.return(undefined);
+  }
+});
+
+it('rejects the first excess byte before reading again, even inside an emoji', async () => {
+  const exact = '🚀'.repeat(1_000_000);
+  const frames = lines((async function* () {
+    yield Buffer.from(exact + '\n' + exact);
+    yield Buffer.from([0xf0]);
+    throw new Error('read past cap');
+  })());
+  expect((await frames.next()).value).toBe(exact);
+  await expect(frames.next()).rejects.toMatchObject({ code: 'invalid_response' });
+});
+
+it('rejects unfinished UTF-8 at SSE EOF and a multiline event over the byte budget', async () => {
+  const part = '🚀'.repeat(510_000);
+  for (const body of [
+    Buffer.concat([Buffer.from('data: '), Buffer.from('🚀').subarray(0, 3)]),
+    Buffer.from('data: {"type":"ping","a":"' + part + '",\ndata: "b":"' + part + '"}\n\n' + delta + completed),
+  ]) {
+    const driver = new OpenAIProvider({ apiKey, fetch: async () => new Response(body, { headers }) });
+    expect(await collect(driver)).toEqual([{ type: 'error', code: 'invalid_response' }]);
+  }
+});
 
 it('reassembles CRLF, multiline data, and arbitrary UTF-8 split points exactly once', async () => {
   const data = Buffer.from(delta + completed + completed);

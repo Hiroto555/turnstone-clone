@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  DelegationInputSchema, DelegationSchema, IdSchema, LeaseSchema, RunSchema, canTransition, http,
+  DelegationInputSchema, DelegationSchema, IdSchema, LeaseSchema, MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
   type ApiInput, type Delegation, type Lease, type Run, type RunStatus,
 } from '@turnstone/shared';
 import { delegations } from './catalog.js';
@@ -129,7 +129,7 @@ export class RuntimeStore extends Services {
   retry(lease: Lease, delayMs = 0) {
     if (!Number.isSafeInteger(delayMs) || delayMs < 0) throw new RuntimeError('invalid_request');
     return this.transaction(now =>
-      this.transition(this.owned(lease, now), 'queued', now, null, null, now + delayMs));
+      this.transition(this.owned(lease, now), 'queued', now, null, null, now + Math.min(delayMs, MAX_RETRY_AFTER_MS)));
   }
 
   children(parentId: string) {
@@ -185,6 +185,13 @@ export class RuntimeStore extends Services {
   }
 
   private recover(run: Run, now: number) {
+    // A lost lease cannot make an already streaming external request safe to resend.
+    if (this.bot(run.botId).provider !== 'mock' && this.get(`SELECT 1 FROM events
+      WHERE thread_id=? AND run_id=? AND type='run.delta' AND json_extract(payload,'$.attempt')=? LIMIT 1`,
+      run.threadId, run.id, run.attempt)) {
+      this.transition(run, 'failed', now, 'interrupted');
+      return;
+    }
     const source = this.get(`SELECT p.pid, p.generation, l.owner FROM leases l
       JOIN lease_processes p ON p.run_id=l.run_id WHERE l.run_id=? AND l.attempt=?`, run.id, run.attempt);
     if (!source || !processExited(Number(source.pid))) {

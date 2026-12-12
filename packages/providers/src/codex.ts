@@ -1,5 +1,5 @@
 import { codexLoginUrl, type AuthStatus, type ProviderRequest } from '@turnstone/shared';
-import { CodexRpc, type CodexOptions } from './codex-rpc.js';
+import { codexFailure, CodexRpc, type CodexOptions } from './codex-rpc.js';
 import { abortable, invalid, object, ProviderError, StreamingProvider } from './stream.js';
 
 async function signedIn(rpc: CodexRpc) {
@@ -22,13 +22,12 @@ async function login(rpc: CodexRpc, options: CodexOptions, signal: AbortSignal) 
   }
 }
 
-function failure(turn: Record<string, unknown>): never {
+function failure(turn: Record<string, unknown>, outputStarted: boolean): never {
   if (turn.status === 'interrupted') throw new ProviderError('cancelled');
-  const info = turn.error && object(turn.error).codexErrorInfo;
-  if (info === 'unauthorized') throw new ProviderError('auth_required');
-  if (info === 'rateLimitExceeded' || info === 'usageLimitExceeded') throw new ProviderError('rate_limit');
-  if (turn.status === 'failed') throw new ProviderError('unavailable');
-  invalid();
+  if (turn.status !== 'failed') invalid();
+  const error = turn.error ? codexFailure(turn.error) : new ProviderError('unavailable');
+  // Worker owns retries. A partially delivered turn never advertises a retry delay.
+  throw outputStarted ? new ProviderError(error.code) : error;
 }
 
 export class CodexProvider extends StreamingProvider {
@@ -100,19 +99,21 @@ export class CodexProvider extends StreamingProvider {
       const turnId = object(start.turn).id;
       if (typeof turnId !== 'string' || !turnId) invalid();
       let finalText: string | undefined;
+      let outputStarted = false;
       for (;;) {
         const { method, params } = await rpc.notification();
         if (params.threadId !== threadId) continue;
         if (method === 'turn/completed') {
           const turn = object(params.turn);
           if (turn.id !== turnId) continue;
-          if (turn.status !== 'completed') failure(turn);
+          if (turn.status !== 'completed') failure(turn, outputStarted);
           this.expired = false;
           return finalText || invalid();
         }
         if (params.turnId !== turnId) continue;
         if (method === 'item/agentMessage/delta') {
           if (typeof params.delta !== 'string' || typeof params.itemId !== 'string') invalid();
+          outputStarted = true;
           yield params.delta;
         } else if (method === 'item/completed') {
           const item = object(params.item);

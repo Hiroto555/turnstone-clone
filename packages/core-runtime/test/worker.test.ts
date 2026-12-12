@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 import type { Provider, ProviderRequest } from '@turnstone/shared';
 import { ApprovalGate, RuntimeStore, StaleLease, Worker, type ApprovalRequest, type WalSample } from '../src/index.js';
 import { WriterBusy } from '../src/database.js';
-import { database, profile, seed, serve } from './fixtures.js';
+import { bot, database, profile, seed, serve } from './fixtures.js';
 
 it('backs off PASSIVE while a reader pins 2048 commits, then converges without losing events', async () => {
   const dir = profile();
@@ -209,6 +209,105 @@ it('lets an aborted scheduler finish cleanup before closing storage', async () =
   await expect.poll(() => started).toBe(true);
   await close();
   expect(finished).toBe(true);
+});
+
+class ClockStore extends RuntimeStore {
+  time = 10_000;
+  protected override now() { return this.time; }
+}
+
+it.each(['rate_limit', 'timeout', 'unavailable'] as const)(
+  'persists pre-output %s backoff through restart and retries once at unlock', async code => {
+    const path = join(profile(), 'runtime.sqlite');
+    let calls = 0;
+    const provider: Provider = { id: 'mock', async *stream() {
+      if (++calls === 1) yield { type: 'error', code, retryAfterMs: 12_345 };
+      else yield { type: 'done', text: 'answer' };
+    } };
+    const first = new ClockStore(path);
+    const run = first.startRun('run', seed(first).input);
+    const worker = new Worker(first, { providers: [provider] });
+    let unlock: number;
+    try {
+      await expect.poll(() => first.getRun(run.id)).toMatchObject({ attempt: 1, status: 'queued' });
+      unlock = first.getRun(run.id).availableAt;
+      if (code === 'rate_limit') expect(unlock).toBe(first.time + 12_345);
+      else expect(unlock - first.time).toBeLessThanOrEqual(750);
+    } finally {
+      await worker.close();
+      first.close();
+    }
+    const next = new ClockStore(path);
+    next.time = unlock - 1;
+    const resumed = new Worker(next, { providers: [provider] });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(next.claim('probe')).toBeUndefined();
+      expect(calls).toBe(1);
+      next.time = unlock;
+      resumed.wake();
+      await expect.poll(() => next.getRun(run.id)).toMatchObject({ attempt: 2, status: 'succeeded' });
+      expect(calls).toBe(2);
+      expect(next.claim('probe')).toBeUndefined();
+    } finally {
+      await resumed.close();
+      next.close();
+    }
+  });
+
+it.each(['unavailable', 'timeout', 'rate_limit', 'cancelled'] as const)(
+  'never retries %s after a delta, even while redaction holds all output', async code => {
+    let calls = 0;
+    const { store } = await serve({ providers: [{ id: 'mock', async *stream() {
+      calls++;
+      yield { type: 'delta', text: 'sk-' };
+      yield { type: 'error', code, retryAfterMs: 30_000 };
+    } }] });
+    const run = store.startRun('run', seed(store).input);
+    await expect.poll(() => store.getRun(run.id)).toMatchObject({ status: 'failed', errorCode: code, attempt: 1 });
+    expect(calls).toBe(1);
+    expect(store.getThread(run.threadId).messages.map(m => m.role)).toEqual(['user']);
+  });
+
+it('does not requeue a partially streamed response at shutdown', async () => {
+  const { store, close, dataDir } = await serve({ providers: [{ id: 'mock', async *stream(_, signal) {
+    yield { type: 'delta', text: 'first.' };
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  } }] });
+  const run = store.startRun('run', seed(store).input);
+  await expect.poll(() => store.events(run.threadId).some(e => e.type === 'run.delta')).toBe(true);
+  await close();
+  const reopened = new RuntimeStore(join(dataDir, 'runtime.sqlite'));
+  try {
+    expect(reopened.getRun(run.id)).toMatchObject({ status: 'failed', errorCode: 'cancelled', attempt: 1 });
+    expect(reopened.claim('restart')).toBeUndefined();
+  } finally {
+    reopened.close();
+  }
+});
+
+it('does not replay a billable turn after its streaming lease expires', async () => {
+  const store = new ClockStore(join(profile(), 'runtime.sqlite'));
+  let calls = 0;
+  const worker = new Worker(store, { providers: [{ id: 'chatgpt', async *stream(_, signal) {
+    calls++;
+    yield { type: 'delta', text: 'sk-' };
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  } }] });
+  try {
+    const { id: botId } = store.createBot('bot', { ...bot, provider: 'chatgpt' });
+    const { id: threadId } = store.createThread('thread', { botId });
+    const run = store.startRun('run', { threadId, prompt: 'question' });
+    await expect.poll(() => store.events(threadId).find(e => e.type === 'run.delta')).toMatchObject({ text: '' });
+    store.time += store.leaseMs;
+    store.reconcile();
+    expect(store.claim('restart')).toBeUndefined();
+    expect(store.getRun(run.id)).toMatchObject({ status: 'failed', errorCode: 'interrupted', attempt: 1 });
+    expect(calls).toBe(1);
+  } finally {
+    await worker.close();
+    store.close();
+  }
 });
 
 it('bounds extreme retry delays before persisting a new lease opportunity', async () => {

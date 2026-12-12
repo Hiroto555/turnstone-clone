@@ -17,7 +17,7 @@ export function barrier() {
 }
 
 // The worker parks at the boundary. Never infer a commit from elapsed time.
-export async function killAt(worker: URL, start: object, point: string) {
+export async function killAt(worker: URL, start: object, point: string, whileParked?: () => Promise<void>) {
   const child = fork(worker, { execArgv: [] });
   const closed = new Promise<string | number | null>(resolve => {
     child.once('close', (code, signal) => resolve(signal ?? code));
@@ -37,6 +37,7 @@ export async function killAt(worker: URL, start: object, point: string) {
       });
       child.send({ type: 'start', ...start, point });
     });
+    await whileParked?.();
   } finally {
     child.kill('SIGKILL');
     exit = await closed;
