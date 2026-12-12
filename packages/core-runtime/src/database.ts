@@ -119,7 +119,7 @@ export class Ledger {
       AND name IN ('lease_processes','crash_recoveries')`)!.n === 2;
     if (initialVersion === 2 && hasRecovery() && this.get(`SELECT count(*) n FROM sqlite_schema
       WHERE type='table' AND name IN ('routine_scans','github_cooldowns','legacy_routine_deadlines',
-        'routine_cadence')`)!.n === 4) return;
+        'routine_cadence','routine_detail_cursors')`)!.n === 5) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const version = this.schemaVersion();
@@ -165,6 +165,10 @@ export class Ledger {
         base_at INTEGER NOT NULL CHECK (base_at >= 0)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS cadence_by_base ON routine_cadence(base_at)`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS routine_detail_cursors (
+        routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+        after_pr INTEGER NOT NULL CHECK (after_pr BETWEEN 1 AND 9007199254740991)
+      ) STRICT`);
       this.db.exec('COMMIT');
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');

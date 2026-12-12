@@ -17,6 +17,11 @@ interface RoutineReader {
  * false for a duplicate. Never append regular thread history to that run. */
 export interface RoutineStore {
   githubCooldown?: GitHubCooldown;
+  /** Rotate detail reads only. A fenced stop keeps the cadence and last success unchanged. */
+  detailCursor?: {
+    read(routine: RoutineScan): number | undefined;
+    stopAfter(routine: RoutineScan, prNumber: number): void;
+  };
   due(now: number): RoutineScan[];
   claim(routine: RoutineScan, nextRunAt: number): RoutineScan | false;
   has?(routine: RoutineScan, prNumber: number): boolean;
@@ -39,6 +44,52 @@ export class PullRequestScheduler implements RoutineScheduler {
   constructor(private readonly reader: RoutineReader,
     private readonly store: RoutineStore, private readonly clock = () => performance.now()) {}
 
+  private async scan(routine: RoutineScan, signal: AbortSignal) {
+    const { repository } = routine;
+    let missing: GitHubDetailNotFoundError | undefined;
+    const fetchDetail = async (number: number) => {
+      signal.throwIfAborted();
+      let detail: PullRequest;
+      try {
+        detail = await this.reader.get(repository, number, signal, this.store.githubCooldown);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof GitHubDetailNotFoundError)) throw error;
+        // Two 404s may indicate lost access. Resume after this PR on the next scheduled scan.
+        if (missing) {
+          this.store.detailCursor?.stopAfter(routine, number);
+          throw error;
+        }
+        missing = error;
+        return;
+      }
+      signal.throwIfAborted();
+      if (detail.repository !== repository || detail.number !== number ||
+        !PullRequestSchema.safeParse(detail).success) invalid();
+      this.store.enqueue(routine, number, prompt(detail));
+    };
+
+    // Rotate a single fresh listing. Buffer only unresolved numbers, never bodies or page offsets.
+    let after = this.store.detailCursor?.read(routine);
+    const prefix: number[] = [];
+    for await (const pr of this.reader.listOpen(repository, signal, this.store.githubCooldown)) {
+      signal.throwIfAborted();
+      if (pr.repository !== repository || !PullRequestSchema.safeParse(pr).success) invalid();
+      if (!this.store.has) {
+        this.store.enqueue(routine, pr.number, prompt(pr));
+      } else if (after !== undefined) {
+        if (!this.store.has(routine, pr.number)) prefix.push(pr.number);
+        if (pr.number === after) after = undefined;
+      } else if (!this.store.has(routine, pr.number)) {
+        await fetchDetail(pr.number);
+      }
+    }
+    // If the anchor closed, the prefix is the whole current list.
+    for (const number of prefix) await fetchDetail(number);
+    signal.throwIfAborted();
+    if (missing) throw missing;
+  }
+
   async tick(now: number, signal: AbortSignal) {
     TimestampSchema.parse(now);
     const started = this.clock();
@@ -54,30 +105,8 @@ export class PullRequestScheduler implements RoutineScheduler {
       if (!routine) continue;
       this.active.add(routine.id);
       try {
-        let missing: GitHubDetailNotFoundError | undefined;
-        for await (const pr of this.reader.listOpen(routine.repository, signal, this.store.githubCooldown)) {
-          signal.throwIfAborted();
-          if (pr.repository !== routine.repository || !PullRequestSchema.safeParse(pr).success) invalid();
-          if (this.store.has?.(routine, pr.number)) continue;
-          let detail = pr;
-          if (this.store.has) {
-            try {
-              detail = await this.reader.get(routine.repository, pr.number, signal, this.store.githubCooldown);
-            } catch (error) {
-              signal.throwIfAborted();
-              // A second 404 may mean lost repository access. Don't probe the entire list.
-              if (missing || !(error instanceof GitHubDetailNotFoundError)) throw error;
-              missing = error;
-              continue;
-            }
-          }
-          signal.throwIfAborted();
-          if (detail.repository !== routine.repository || detail.number !== pr.number ||
-            !PullRequestSchema.safeParse(detail).success) invalid();
-          this.store.enqueue(routine, pr.number, prompt(detail));
-        }
+        await this.scan(routine, signal);
         signal.throwIfAborted();
-        if (missing) throw missing;
         this.store.success(routine, now);
       } catch (cause) {
         signal.throwIfAborted();
