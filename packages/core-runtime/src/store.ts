@@ -60,7 +60,11 @@ export class RuntimeStore extends Services {
 
   listUncertainOperations() { return this.operations.uncertain(); }
 
-  reconcileOperation(id: string, lookup: OperationLookup) {
+  async reconcileOperation(id: string, lookup: OperationLookup) {
+    const row = this.operations.get(id);
+    // A receipt lookup must not erase recovery evidence before the run is fenced.
+    if (row?.state === 'uncertain' && this.getRun(row.runId).status === 'running')
+      throw new RuntimeError('conflict');
     return this.operations.reconcile(id, lookup);
   }
 
@@ -304,15 +308,15 @@ export class RuntimeStore extends Services {
     return this.transaction(now => {
       let recovered = 0;
       // A dead Core can leave a still-unexpired lease. A second live Core is not a crash.
-      for (const { runId, attempt } of this.operations.inFlight()) {
-        const owner = this.get(`SELECT l.expires_at, p.pid FROM leases l LEFT JOIN lease_processes p USING(run_id)
-          WHERE l.run_id=? AND l.attempt=?`, runId, attempt);
-        if (owner?.pid && Number(owner.expires_at) > now && !processExited(Number(owner.pid))) continue;
-        const current = this.get('SELECT status, attempt FROM runs WHERE id=?', runId);
-        if (current?.status === 'running' && current.attempt === attempt) {
-          this.transition(this.getRun(runId), 'failed', now, 'delivery_uncertain');
-          recovered++;
-        } else this.operations.recover(runId, attempt);
+      const writers = this.db.prepare(`SELECT r.id, l.expires_at, p.pid FROM runs r
+        LEFT JOIN leases l ON l.run_id=r.id AND l.attempt=r.attempt
+        LEFT JOIN lease_processes p ON p.run_id=l.run_id
+        WHERE r.status='running' AND EXISTS (SELECT 1 FROM external_operations o
+          WHERE o.run_id=r.id AND o.attempt=r.attempt AND o.state IN ('claimed','dispatched','uncertain'))`).all();
+      for (const owner of writers) {
+        if (owner.pid && Number(owner.expires_at) > now && !processExited(Number(owner.pid))) continue;
+        this.transition(this.getRun(String(owner.id)), 'failed', now, 'delivery_uncertain');
+        recovered++;
       }
       const expired = this.db.prepare(`SELECT id FROM runs r LEFT JOIN leases l ON l.run_id=r.id
         WHERE status='running' AND (l.run_id IS NULL OR l.expires_at<=?) LIMIT 128`).all(now);

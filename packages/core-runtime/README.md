@@ -83,7 +83,8 @@ await runtime.store.reconcileOperation(id, lookupExternalStatus);
 - 送信権を確保した試行の所有者が消失、失効、取消となった場合、未確定の送信は
   `uncertain` とし、再送せず run は `delivery_uncertain` で失敗する（取消は取消のまま）。
   起動時に MCP が未登録でも復旧する。別の有効な試行は回収しない。
-- 照会はホスト専用の読み取り処理。受理を確認した場合だけ
+- 照会はホスト専用の読み取り処理。元の run が実行中なら `conflict` となるので、終了後に照会する。
+  受理を確認した場合だけ
   `{state:'confirmed', externalRef}`、効果なしと確定した場合だけ `{state:'failed'}`、
   それ以外は `{state:'uncertain'}` を返す。照会だけでは run を再開しない。
 

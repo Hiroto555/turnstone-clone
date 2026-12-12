@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { operationId, registerMcpWrites, type McpOptions } from '../../providers/src/index.js';
-import { startRuntime } from '../src/index.js';
-import { database, seed, serve, token } from './fixtures.js';
+import { OperationLedger, operationId, registerMcpWrites, type McpOptions } from '../../providers/src/index.js';
+import { RuntimeStore, startRuntime } from '../src/index.js';
+import { database, profile, seed, serve, token } from './fixtures.js';
 
 const secret = 'vault-canary';
 const receipt = { state: 'confirmed', externalRef: 'event-7' } as const;
@@ -47,6 +47,31 @@ it('requires a live attempt and one-shot approval, not just an authorized model'
     const bytes = readFileSync(join(dataDir, 'runtime.sqlite' + suffix));
     for (const canary of [secret, token, 'private-title']) expect(bytes.includes(canary)).toBe(false);
   }
+});
+
+it('fences a lost owner between uncertain settlement and run completion before allowing lookup', async () => {
+  const dataDir = profile();
+  const path = join(dataDir, 'runtime.sqlite');
+  const store = new RuntimeStore(path);
+  const run = store.startRun('write', seed(store).input);
+  const { attempt } = store.claim('owner')!;
+  const id = operationId(run.id, 'write');
+  const ledger = new OperationLedger(path);
+  const claim = ledger.claim({ operationId: id, runId: run.id, attempt, inputHash: 'a'.repeat(64), target: 'calendar' });
+  await claim!.dispatch(async () => ({ state: 'uncertain' }));
+  ledger.close();
+  const lookup = vi.fn(async () => receipt);
+  await expect(store.reconcileOperation(id, lookup)).rejects.toThrow('conflict');
+  expect(lookup).not.toHaveBeenCalled();
+  store.close(); // Owner gone but the lease has not expired.
+  const next = await startRuntime({ token, dataDir });
+  try {
+    expect(next.store.getRun(run.id)).toMatchObject({ status: 'failed', errorCode: 'delivery_uncertain' });
+    expect(await next.store.reconcileOperation(id, lookup)).toMatchObject(receipt);
+    expect(next.store.reconcile().recovered).toBe(0);
+    expect(next.store.claim('retry')).toBeUndefined();
+    expect(next.store.getRun(run.id)).toMatchObject({ status: 'failed', attempt });
+  } finally { await next.close(); }
 });
 
 it('leaves a lost receipt uncertain until a definitive lookup, even without an MCP registration', async () => {
