@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MAX_RETRY_AFTER_MS, PullRequestSchema, RepositorySchema, type GitHubReader, type PullRequest,
@@ -11,6 +12,19 @@ const MAX_SCANS = 3;
 
 type Target = { page: number; budget: { remaining: number } } | { number: number };
 
+export interface GitHubCooldown {
+  read(connection: string): number;
+  /** Atomically retain the later deadline, independent of any routine or scan. */
+  extend(connection: string, until: number): void;
+}
+
+/** The Reader's deadline uses the same wall clock as the durable schedule. */
+export class GitHubCooldownError extends ProviderError {
+  constructor(wait: number, readonly blockedUntil: number) {
+    super('rate_limit', wait);
+  }
+}
+
 export interface GitHubOptions {
   allowedRepositories?: () => readonly string[];
   /** Omit only for explicitly anonymous public reads. */
@@ -18,6 +32,8 @@ export interface GitHubOptions {
   fetch?: HttpClient;
   timeoutMs?: number;
   now?: () => number;
+  elapsed?: () => number;
+  cooldown?: GitHubCooldown;
 }
 
 function pullRequest(repository: string, data: unknown): PullRequest {
@@ -46,9 +62,11 @@ async function json(response: Response, signal: AbortSignal) {
 
 export class GitHubPullRequestReader implements GitHubReader {
   private readonly now: () => number;
-  private blockedUntil = 0;
+  private readonly elapsed: () => number;
+  private readonly limits = new Map<string, { wall: number; elapsed: number }>();
   constructor(private readonly options: GitHubOptions = {}) {
     this.now = options.now ?? Date.now;
+    this.elapsed = options.elapsed ?? options.now ?? (() => performance.now());
   }
 
   canRead(repository: string, method = 'GET', url = this.listUrl(repository)) {
@@ -62,11 +80,11 @@ export class GitHubPullRequestReader implements GitHubReader {
     return 'https://api.github.com/repos/' + repository + '/pulls';
   }
 
-  async *listOpen(repository: string, signal: AbortSignal): AsyncGenerator<PullRequest> {
+  async *listOpen(repository: string, signal: AbortSignal, cooldown?: GitHubCooldown): AsyncGenerator<PullRequest> {
     const budget = { remaining: MAX_LIST_REQUESTS };
     const emitted = new Set<number>();
     const read = async (page: number) => {
-      const { data, more } = await this.page(repository, { page, budget }, signal);
+      const { data, more } = await this.page(repository, { page, budget }, signal, cooldown);
       if (!Array.isArray(data) || data.length > PAGE_SIZE || (more && !data.length)) invalid();
       const pulls = data.map(row => {
         if (object(row).state !== 'open') invalid();
@@ -103,21 +121,51 @@ export class GitHubPullRequestReader implements GitHubReader {
     invalid();
   }
 
-  async get(repository: string, number: number, signal: AbortSignal): Promise<PullRequest> {
+  async get(repository: string, number: number, signal: AbortSignal, cooldown?: GitHubCooldown): Promise<PullRequest> {
     if (!Number.isSafeInteger(number) || number <= 0) invalid();
-    const { data } = await this.page(repository, { number }, signal);
+    const { data } = await this.page(repository, { number }, signal, cooldown);
     const result = pullRequest(repository, data);
     if (result.number !== number) invalid();
     return result;
   }
 
-  private checkRead(repository: string, path: string) {
-    if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
-    const remaining = this.blockedUntil - this.now();
-    if (remaining > 0) throw new ProviderError('rate_limit', remaining);
+  private checkLimit(connection: string, cooldown: GitHubCooldown | undefined) {
+    const local = this.limits.get(connection);
+    const wall = Math.max(local?.wall ?? 0, cooldown?.read(connection) ?? 0);
+    const now = this.now();
+    const wait = Math.ceil(Math.max(wall - now, (local?.elapsed ?? 0) - this.elapsed()));
+    if (wait > 0) throw new GitHubCooldownError(wait, now + wait);
+    this.limits.delete(connection);
   }
 
-  private async page(repository: string, target: Target, signal: AbortSignal) {
+  private observe(response: Response, connection: string, cooldown: GitHubCooldown | undefined) {
+    const now = this.now();
+    const serverDate = Date.parse(response.headers.get('date') ?? '');
+    const reference = Number.isFinite(serverDate) ? serverDate : now;
+    const extend = (wait: number) => {
+      const local = this.limits.get(connection);
+      const wall = Math.max(local?.wall ?? 0, now + wait);
+      this.limits.set(connection, { wall, elapsed: Math.max(local?.elapsed ?? 0, this.elapsed() + wait) });
+      cooldown?.extend(connection, wall);
+    };
+    try {
+      checkStatus(response, reference);
+    } catch (error) {
+      if (error instanceof ProviderError && error.code === 'rate_limit') {
+        extend(error.retryAfterMs ?? 60_000);
+        if (cooldown) this.checkLimit(connection, cooldown);
+      }
+      throw error;
+    }
+    if (response.headers.get('x-ratelimit-remaining') === '0') {
+      const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+      extend(reset > reference ? Math.min(Math.ceil(reset - reference), MAX_RETRY_AFTER_MS) : 60_000);
+    }
+    return response;
+  }
+
+  private async page(repository: string, target: Target, signal: AbortSignal, fallback?: GitHubCooldown) {
+    const cooldown = this.options.cooldown ?? fallback;
     if (!RepositorySchema.safeParse(repository).success) invalid();
     const suffix = 'number' in target ? '/' + target.number
       : '?state=open&sort=created&direction=asc&per_page=' + PAGE_SIZE + '&page=' + target.page;
@@ -125,7 +173,7 @@ export class GitHubPullRequestReader implements GitHubReader {
     const path = url.split('?')[0]!;
     for (let attempt = 0; ; attempt++) {
       if (signal.aborted) throw new ProviderError('cancelled');
-      this.checkRead(repository, path);
+      if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
       if ('page' in target && target.budget.remaining-- <= 0) invalid();
       const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 20_000);
       const combined = AbortSignal.any([signal, deadline]);
@@ -133,23 +181,20 @@ export class GitHubPullRequestReader implements GitHubReader {
         const headers: Record<string, string> = {
           Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10', 'User-Agent': 'Turnstone',
         };
+        let connection = 'anonymous';
         if (this.options.token) {
           const token = await abortable(this.options.token(), combined);
           if (!token) throw new ProviderError('auth_required');
           headers.Authorization = 'Bearer ' + token;
+          connection = createHash('sha256').update('github:rest:').update(token).digest('hex');
         }
         combined.throwIfAborted();
-        this.checkRead(repository, path);
+        if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
+        this.checkLimit(connection, cooldown);
+        // Record response headers even when a cancelled consumer no longer needs the body.
         const response = await abortable((this.options.fetch ?? fetch)(url, {
           method: 'GET', redirect: 'error', headers, signal: combined,
-        }), combined);
-        const now = this.now();
-        checkStatus(response, now);
-        if (response.headers.get('x-ratelimit-remaining') === '0') {
-          const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
-          const wait = reset > now ? Math.min(Math.ceil(reset - now), MAX_RETRY_AFTER_MS) : 60_000;
-          this.blockedUntil = Math.max(this.blockedUntil, now + wait);
-        }
+        }).then(response => this.observe(response, connection, cooldown)), combined);
         // Never follow the URL in Link; rebuild the next page on the pinned host.
         const more = /;\s*rel="next"/i.test(response.headers.get('link') ?? '');
         return { data: await json(response, combined), more };
@@ -157,9 +202,6 @@ export class GitHubPullRequestReader implements GitHubReader {
         if (signal.aborted) throw new ProviderError('cancelled');
         const error = deadline.aborted ? new ProviderError('timeout')
           : cause instanceof ProviderError ? cause : new ProviderError('unavailable');
-        if (error.code === 'rate_limit') {
-          this.blockedUntil = Math.max(this.blockedUntil, this.now() + (error.retryAfterMs ?? 60_000));
-        }
         if (attempt >= 2 || (error.code !== 'timeout' && error.code !== 'unavailable')) throw error;
         await delay(250 * 2 ** attempt * (1 + Math.random()), undefined, { signal }).catch(() => {
           throw new ProviderError('cancelled');

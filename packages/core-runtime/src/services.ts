@@ -53,7 +53,9 @@ export class Services extends Catalog {
   setRoutineEnabled(key: string, input: ApiInput<'setRoutineEnabled'>) {
     const value = http.setRoutineEnabled.input.parse(input);
     return this.once('setRoutineEnabled', key, hash(value), RoutineSchema, now => {
-      const changed = this.run(`UPDATE routines SET enabled=?,next_run_at=? WHERE id=? AND enabled<>?`,
+      const changed = this.run(`UPDATE routines SET enabled=?,next_run_at=max(?,coalesce(
+        (SELECT not_before FROM legacy_routine_deadlines WHERE routine_id=routines.id),0))
+        WHERE id=? AND enabled<>?`,
         Number(value.enabled), now, value.routineId, Number(value.enabled));
       if (changed.changes) this.advanceScan(value.routineId, false);
       return this.routine(value.routineId);
@@ -90,6 +92,18 @@ export class Services extends Catalog {
   }
 
   readonly routines = {
+    // A response can extend the connection's deadline even after its scan was fenced.
+    githubCooldown: {
+      read: (connection: string) => Number(this.get(
+        'SELECT blocked_until FROM github_cooldowns WHERE connection=?', connection,
+      )?.blocked_until ?? 0),
+      extend: (connection: string, until: number) => {
+        this.run(`INSERT INTO github_cooldowns (connection, blocked_until) VALUES (?,?)
+          ON CONFLICT(connection) DO UPDATE SET blocked_until=max(blocked_until,excluded.blocked_until)`,
+        connection, TimestampSchema.parse(until));
+      },
+    },
+
     due: (now: number): RoutineScan[] => this.db.prepare(scans +
       ' WHERE r.enabled=1 AND r.next_run_at<=? ORDER BY r.next_run_at,r.rowid',
     ).all(now).map(row => ({ ...routine(row), generation: Number(row.generation) })),

@@ -94,13 +94,29 @@ function tempPrefix(path: string) {
   return '.turnstone-' + basename(path) + '.';
 }
 
+function isTempFor(path: string, name: string) {
+  const prefix = tempPrefix(path);
+  const suffix = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/;
+  return name.startsWith(prefix) && suffix.test(name.slice(prefix.length));
+}
+
+export type StagedFile = { name: string; dev: number; ino: number; ctimeMs: number; size: number };
+
+// A successful rename consumes this exact directory entry. A different temp
+// (even a replacement at the same name) cannot prove non-publication.
+export function stillStaged(path: string, staged?: StagedFile) {
+  if (!staged || typeof staged.name !== 'string' || !isTempFor(path, staged.name)) return false;
+  const stat = checkFile(join(dirname(path), staged.name));
+  return !!stat && stat.dev === staged.dev && stat.ino === staged.ino &&
+    stat.ctimeMs === staged.ctimeMs && stat.size === staged.size;
+}
+
 // Run inside the scope queue, so no live write for these targets can be in flight.
 export async function cleanupInterruptedWrites(file: ScopeFile) {
-  const prefixes = [file.path, file.state, file.previous].map(tempPrefix);
-  const suffix = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/;
+  const targets = [file.path, file.state, file.previous];
   checkDirectory(file.dir);
   for (const entry of await fs.readdir(file.dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !prefixes.some(p => entry.name.startsWith(p) && suffix.test(entry.name.slice(p.length)))) {
+    if (!entry.isFile() || !targets.some(target => isTempFor(target, entry.name))) {
       continue;
     }
     const path = join(file.dir, entry.name);
@@ -110,7 +126,7 @@ export async function cleanupInterruptedWrites(file: ScopeFile) {
 
 export type PublicationPhase = 'written' | 'synced' | 'published' | 'durable';
 
-export async function atomicWrite(path: string, text: string, beforeRename?: () => Promise<boolean>,
+export async function atomicWrite(path: string, text: string, beforeRename?: (file: StagedFile) => Promise<boolean>,
   observe?: (phase: PublicationPhase) => void) {
   const dir = dirname(path);
   const temp = join(dir, tempPrefix(path) + randomUUID() + '.tmp');
@@ -128,10 +144,10 @@ export async function atomicWrite(path: string, text: string, beforeRename?: () 
     } finally {
       await file.close();
     }
-    if (beforeRename && !await beforeRename()) return false;
-    const current = checkFile(temp);
-    if (!current || current.ino !== original.ino || current.dev !== original.dev ||
-        current.ctimeMs !== original.ctimeMs || current.size !== Buffer.byteLength(text)) {
+    const { dev, ino, ctimeMs } = original;
+    const staged = { name: basename(temp), dev, ino, ctimeMs, size: Buffer.byteLength(text) };
+    if (beforeRename && !await beforeRename({ ...staged })) return false;
+    if (!stillStaged(path, staged)) {
       throw new Error('Brain temporary file changed before publication');
     }
     checkFile(path);
