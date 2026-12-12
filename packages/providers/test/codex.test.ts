@@ -99,6 +99,12 @@ it('only opens a matching official sign-in URL and checks the signed-in account'
   expect(invalid.openExternal).not.toHaveBeenCalled();
 });
 
+it.each(['missing-state', 'empty-state', 'duplicate-state'])('requires one OAuth state before opening (%s)', async mode => {
+  const { provider, openExternal } = await fixture(mode);
+  expect(await provider.signIn()).toEqual({ provider: 'chatgpt', status: 'unavailable' });
+  expect(openExternal).not.toHaveBeenCalled();
+});
+
 it('cancels login without leaking OAuth data and releases the profile', async () => {
   const { provider, openExternal } = await fixture('hang-login');
   const abort = new AbortController();
@@ -141,7 +147,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   if (method === 'initialized') return;
   if (method === 'account/read') return reply({account:{type:mode === 'apiKey' ? 'apiKey' : 'chatgpt'}});
   if (method === 'account/login/start') {
-    const authUrl = mode === 'badurl' ? 'https://auth.openai.com.invalid/' : 'https://auth.openai.com/oauth/authorize?state=test';
+    const query = {'missing-state':'', 'empty-state':'?state=', 'duplicate-state':'?state=a&state=b'}[mode] ?? '?state=test';
+    const authUrl = mode === 'badurl' ? 'https://auth.openai.com.invalid/' : 'https://auth.openai.com/oauth/authorize' + query;
     reply({type:'chatgpt',loginId:'l',authUrl});
     event('account/login/completed', {loginId:'stale',success:false});
     if (mode !== 'hang-login') event('account/login/completed', {loginId:'l',success:true});

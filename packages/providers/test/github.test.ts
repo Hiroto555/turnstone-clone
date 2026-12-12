@@ -10,6 +10,18 @@ const row = {
   created_at: '2026-01-01T00:00:00Z', updated_at: '2026-02-01T00:00:00Z',
 };
 
+it('limits the read policy to GET for the configured repository and API host', () => {
+  const reader = new GitHubPullRequestReader({ allowedRepositories: () => [repository] });
+  const list = 'https://api.github.com/repos/org/repo/pulls';
+  expect(reader.canRead(repository, 'GET', list)).toBe(true);
+  expect(reader.canRead(repository, 'GET', list + '/1')).toBe(true);
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']) {
+    expect(reader.canRead(repository, method, list)).toBe(false);
+  }
+  expect(reader.canRead('org/other')).toBe(false);
+  expect(reader.canRead(repository, 'GET', list.replace('api.github.com', 'example.org'))).toBe(false);
+});
+
 it('uses only GET on fixed GitHub endpoints, even with untrusted pagination links', async () => {
   const received: string[] = [];
   const server = createServer((req, res) => {

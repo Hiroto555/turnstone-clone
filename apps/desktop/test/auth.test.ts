@@ -61,6 +61,19 @@ it.each(['unknown', 'basic_text', 'disabled'] as const)('refuses %s before readi
   expect(readdirSync(directory)).toEqual([]);
 });
 
+it('stops before encryption when OS protection becomes unavailable during confirmation', async () => {
+  const { storage, native, auth } = fixture();
+  native.confirm.mockImplementationOnce(async () => {
+    vi.mocked(storage.getSelectedStorageBackend).mockReturnValue('basic_text');
+    return true;
+  });
+  await expect(auth.signIn('openai')).rejects.toThrow('Unavailable');
+  expect(native.readText).not.toHaveBeenCalled();
+  expect(storage.encryptString).not.toHaveBeenCalled();
+  expect(native.clear).not.toHaveBeenCalled();
+  expect(readdirSync(directory)).toEqual([]);
+});
+
 it('requires native consent and returns only status, persists ciphertext, respects a locked record', async () => {
   const { storage, native, auth, key } = fixture();
   native.confirm.mockResolvedValueOnce(false);
@@ -111,6 +124,10 @@ it('delegates OAuth to a single Codex client, confines browser opens and propaga
   }));
   expect(await auth.status(provider)).toMatchObject({ status: 'reauth_required' });
   await expect(auth.signIn(provider)).rejects.toThrow();
+  for (target of ['http://auth.openai.com/oauth/authorize?state=test', 'file:///login',
+    'https://auth.openai.com/oauth/authorize', 'https://auth.openai.com/oauth/authorize?state=a&state=b']) {
+    await expect(auth.signIn(provider)).rejects.toThrow('Invalid login');
+  }
   expect(native.openExternal).not.toHaveBeenCalled();
   target = 'https://auth.openai.com/oauth/authorize?state=private';
   expect(await auth.signIn(provider)).toEqual({ provider, status: 'ready' });

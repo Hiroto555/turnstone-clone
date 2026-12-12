@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Document, isAlias, isSeq, parseDocument, visit } from 'yaml';
+import { Document, isAlias, isScalar, isSeq, parseDocument, visit } from 'yaml';
 import {
   BrainFrontmatterSchema, BrainSnapshotSchema,
   type BrainEntry, type BrainScope, type BrainSnapshot,
@@ -62,6 +62,12 @@ export function parseDocumentFile(scope: BrainScope, text: string | null) {
   visit(header, {
     Node(_, node) {
       if (isAlias(node) || node.tag || node.anchor) throw new Error('Unsupported Brain YAML');
+    },
+  });
+  // Check tags and aliases even inside ignored fields before removing mapping keys.
+  visit(header, {
+    Pair(_, { key }) {
+      if (isScalar(key) && (key.value === '__proto__' || key.value === 'constructor')) return visit.REMOVE;
     },
   });
   const metadata = BrainFrontmatterSchema.parse(header.toJS({ maxAliasCount: 0 }));

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -24,12 +24,17 @@ const status: Record<ApiError['code'], number> = {
   invalid_request: 400, unauthorized: 401, not_found: 404, conflict: 409, rate_limit: 429, internal: 500,
 };
 
+function authorizationDigest(header: string) {
+  return createHash('sha256').update(header).digest();
+}
+
 function authenticate(req: IncomingMessage, expected: Buffer) {
-  const actual = Buffer.from(req.headers.authorization ?? '');
   if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== '127.0.0.1:' + req.socket.localPort ||
     req.headers.origin !== undefined || req.headersDistinct.host?.length !== 1 ||
-    req.headersDistinct.authorization?.length !== 1 || actual.length !== expected.length ||
-    !timingSafeEqual(actual, expected)) throw new RuntimeError('unauthorized');
+    req.headersDistinct.authorization?.length !== 1 ||
+    !timingSafeEqual(authorizationDigest(req.headers.authorization ?? ''), expected)) {
+    throw new RuntimeError('unauthorized');
+  }
 }
 
 function parse<T>(schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } }, value: unknown) {
@@ -113,7 +118,7 @@ async function route(req: IncomingMessage, response: ServerResponse, expected: B
 
 export async function startRuntime(options: RuntimeOptions) {
   if (!/^[A-Za-z0-9._~+/-]{32,256}={0,2}$/.test(options.token)) throw new Error('invalid_token');
-  const expected = Buffer.from('Bearer ' + options.token);
+  const expected = authorizationDigest('Bearer ' + options.token);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
   const path = join(options.dataDir, 'runtime.sqlite');
   const store = options.openStore ? options.openStore(path, options.leaseMs) : new RuntimeStore(path, options.leaseMs);

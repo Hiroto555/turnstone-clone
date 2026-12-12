@@ -60,6 +60,7 @@ function fixture() {
 it('rejects other windows, nested frames and even a query on the expected local page', async () => {
   const { handlers, signIn, event } = fixture();
   for (const handle of handlers.values()) {
+    await expect(handle({ ...event, senderFrame: null }, 'openai')).rejects.toThrow('Forbidden');
     await expect(handle({ ...event, sender: {} }, 'openai')).rejects.toThrow('Forbidden');
     await expect(handle({ ...event, senderFrame: { ...event.senderFrame } }, 'openai')).rejects.toThrow('Forbidden');
   }

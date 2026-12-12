@@ -19,6 +19,7 @@ export class ApprovalGate {
   private status: 'pending' | 'approved' | 'denied' | 'consumed' = 'pending';
 
   constructor(runId: string, attempt: number, action: string, input: ProviderRequest, scheduled: boolean) {
+    if (input.runId !== runId) throw new Error('approval_run_mismatch');
     this.request = Object.freeze({
       id: randomUUID(), runId, attempt, action, inputHash: hash(input), schedule: scheduled ? 'saved' : 'none',
     });
