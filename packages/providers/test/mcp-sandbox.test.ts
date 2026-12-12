@@ -131,6 +131,18 @@ it('sends a single tools/call across concurrent approvals, pins the account and 
   await expect(host.write(request, permits[0]!, signal)).rejects.toThrow('auth_required');
 });
 
+it('keeps unresolved effects fenced across permission revisions and new operation IDs', async () => {
+  const { transport, calls } = http(() => new Response(null, { status: 202 }));
+  const original = sandbox(transport);
+  const grant = await original.requestApproval(request, signal);
+  expect((await original.write(request, grant, signal)).state).toBe('uncertain');
+  const updated = sandbox(transport, { version: 'v2' });
+  const retry = { ...request, operationId: operationId('replacement', 'calendar') };
+  await expect(updated.write(retry, await updated.requestApproval(retry, signal), signal)).rejects.toThrow();
+  expect(ledger.get(retry.operationId)).toBeUndefined();
+  expect(calls).toHaveBeenCalledTimes(1);
+});
+
 it('rechecks the attempt after async setup and refuses unpinned HTTP endpoints', async () => {
   const { transport, calls, fetch } = http();
   for (const endpoint of ['http://example.org/mcp', 'https://a:b@example.org/', 'https://example.org/?key=x']) {
