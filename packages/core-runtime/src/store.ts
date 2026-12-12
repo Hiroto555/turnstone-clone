@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
-  DelegationInputSchema, DelegationSchema, IdSchema, LeaseSchema, MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
-  type ApiInput, type Delegation, type Lease, type Run, type RunStatus,
+  DelegationInputSchema, GenerationDelegationSchema, IdSchema, LeaseSchema, MAX_FANOUT,
+  MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
+  type ApiInput, type GenerationDelegation, type Lease, type Run, type RunStatus,
 } from '@turnstone/shared';
 import { delegations } from './catalog.js';
 import { RuntimeError, hash, mask } from './database.js';
@@ -10,6 +11,7 @@ import { Services } from './services.js';
 export type Step = { stepKey: string; childBotId: string; prompt: string };
 
 const crashWindowMs = 5 * 60_000;
+const fanoutInputBytes = 256 * 1024;
 
 function processExited(pid: number) {
   try {
@@ -73,10 +75,18 @@ export class RuntimeStore extends Services {
         FROM crash_recoveries c WHERE c.run_id=r.id AND c.recovered_at>? AND c.recovered_at<=?) isolated
         FROM runs r WHERE status='queued' AND available_at<=?
         AND (? IS NULL OR r.id=?)
-        AND (parent_run_id IS NULL OR EXISTS (
-          SELECT 1 FROM delegations d JOIN runs p ON p.id=d.parent_run_id
-          WHERE d.child_run_id=r.id AND d.resolved_at IS NULL AND p.status='waiting_for_child'))
-        AND NOT EXISTS (SELECT 1 FROM delegations WHERE parent_run_id=r.id AND resolved_at IS NULL)
+        AND (parent_run_id IS NULL OR NOT EXISTS (
+          WITH RECURSIVE path(id,parent) AS (
+            SELECT r.id,r.parent_run_id UNION SELECT p.id,p.parent_run_id FROM path JOIN runs p ON p.id=path.parent
+          )
+          SELECT 1 FROM path WHERE parent IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM delegations d JOIN open_fanouts f ON f.parent_run_id=d.parent_run_id
+              AND f.generation=d.parent_generation
+            WHERE d.child_run_id=path.id AND d.resolved_at IS NULL AND NOT EXISTS (
+              SELECT 1 FROM delegations s JOIN runs c ON c.id=s.child_run_id
+              WHERE s.parent_run_id=f.parent_run_id AND s.parent_generation=f.generation
+                AND c.status IN ('failed','cancelled')))))
+        AND NOT EXISTS (SELECT 1 FROM fanouts WHERE parent_run_id=r.id AND joined_at IS NULL)
         ORDER BY available_at,rowid LIMIT 1`, now - crashWindowMs, now, now, runId ?? null, runId ?? null);
       if (!row) return;
       // Replay shared failures and the last automatic attempt alone to avoid blaming bystanders.
@@ -132,56 +142,93 @@ export class RuntimeStore extends Services {
       this.transition(this.owned(lease, now), 'queued', now, null, null, now + Math.min(delayMs, MAX_RETRY_AFTER_MS)));
   }
 
-  children(parentId: string) {
-    return this.many(DelegationSchema, delegations + ' WHERE parent_run_id=? ORDER BY rowid', parentId)
-      .map(edge => ({ edge, child: this.getRun(edge.childRunId) }));
+  children(parentId: string, generation?: number) {
+    const edges = generation === undefined
+      ? this.many(GenerationDelegationSchema, delegations + ' WHERE parent_run_id=? ORDER BY rowid', parentId)
+      : this.many(GenerationDelegationSchema, delegations +
+        ' WHERE parent_run_id=? AND parent_generation=? ORDER BY ordinal', parentId, generation);
+    return edges.map(edge => ({ edge, child: this.getRun(edge.childRunId) }));
   }
 
-  delegate(lease: Lease, input: Step) {
-    const { stepKey, childBotId, prompt } = DelegationInputSchema.parse({ ...input, parentRunId: lease.runId });
-    return this.transaction(now => {
+  summaryChildren(parentId: string) {
+    const set = this.get(`SELECT generation, batch_key, expected_count, joined_at FROM fanouts
+      WHERE parent_run_id=? ORDER BY generation DESC LIMIT 1`, parentId);
+    if (!set) return [];
+    if (set.joined_at === null) throw new RuntimeError('conflict');
+    if (String(set.batch_key).startsWith('legacy:')) return this.children(parentId);
+    const children = this.children(parentId, Number(set.generation));
+    if (children.length !== set.expected_count) throw new RuntimeError('conflict');
+    return children;
+  }
+
+  providerAttempt(lease: Lease) {
+    const last = this.get(`SELECT parent_attempt FROM fanouts WHERE parent_run_id=? AND joined_at IS NOT NULL
+      ORDER BY generation DESC LIMIT 1`, lease.runId);
+    return lease.attempt - Number(last?.parent_attempt ?? 0);
+  }
+
+  delegate(lease: Lease, input: Step, batchKey?: string): Run;
+  delegate(lease: Lease, input: readonly Step[], batchKey?: string): Run[];
+  delegate(lease: Lease, input: Step | readonly Step[], batchKey?: string): Run | Run[];
+  delegate(lease: Lease, input: Step | readonly Step[], batchKey?: string) {
+    const specs = Array.isArray(input) ? input : [input];
+    if (!specs.length || specs.length > MAX_FANOUT) throw new RuntimeError('invalid_request');
+    const steps = specs.map(step => DelegationInputSchema.parse({ ...step, parentRunId: lease.runId }));
+    const keys = steps.map(step => step.stepKey);
+    if (new Set(keys).size !== steps.length ||
+        steps.reduce((n, step) => n + Buffer.byteLength(mask(step.prompt)), 0) > fanoutInputBytes)
+      throw new RuntimeError('invalid_request');
+    const key = batchKey === undefined ? 'plan:steps:' + hash(keys.sort()) : 'plan:id:' + IdSchema.parse(batchKey);
+    const children = this.transaction(now => {
       const parent = this.owned(lease, now);
-      const existing = this.children(parent.id).find(({ edge }) => edge.stepKey === stepKey);
+      const existing = this.get('SELECT generation FROM fanouts WHERE parent_run_id=? AND batch_key=?', parent.id, key)
+        ?? (batchKey === undefined && steps.length === 1 && this.get(`SELECT f.generation FROM fanouts f
+          JOIN delegations d ON d.parent_run_id=f.parent_run_id AND d.parent_generation=f.generation
+          WHERE f.parent_run_id=? AND f.batch_key LIKE 'legacy:%' AND d.step_key=?`, parent.id, steps[0]!.stepKey));
       if (existing) {
-        if (existing.child.botId !== childBotId || existing.child.prompt !== mask(prompt))
-          throw new RuntimeError('conflict');
-        return existing.child;
+        const previous = this.children(parent.id, Number(existing.generation));
+        if (previous.length !== steps.length || previous.some(({ edge, child }, i) => {
+          const step = steps[i]!;
+          return edge.stepKey !== step.stepKey || child.botId !== step.childBotId || child.prompt !== mask(step.prompt);
+        })) throw new RuntimeError('conflict');
+        return previous.map(({ child }) => child);
       }
-      this.bot(childBotId);
+      for (const step of steps) this.bot(step.childBotId);
       let ancestor = parent;
       for (let depth = 1; ; depth++) {
-        if (ancestor.botId === childBotId || depth > 8) throw new RuntimeError('conflict');
+        if (steps.some(step => step.childBotId === ancestor.botId) || depth > 8) throw new RuntimeError('conflict');
         if (!ancestor.parentRunId) break;
         ancestor = this.getRun(ancestor.parentRunId);
       }
-      const child = this.enqueue(parent.threadId, childBotId, parent.id, prompt, now);
-      this.run('INSERT INTO delegations VALUES (?,?,?,?,NULL)', parent.id, stepKey, child.id, now);
-      this.append(parent.threadId, parent.id, now, { type: 'delegation.created', delegation: {
-        parentRunId: parent.id, stepKey, childRunId: child.id, createdAt: now, resolvedAt: null,
-      } });
+      const generation = Number(this.get(`INSERT INTO fanouts(parent_run_id,generation,batch_key,expected_count,parent_attempt)
+        SELECT ?, coalesce(max(generation),0)+1, ?, ?, ? FROM fanouts WHERE parent_run_id=? RETURNING generation`,
+      parent.id, key, steps.length, parent.attempt, parent.id)!.generation);
+      const scheduled = steps.map(({ stepKey, childBotId, prompt }, ordinal) => {
+        const child = this.enqueue(parent.threadId, childBotId, parent.id, prompt, now);
+        this.run(`INSERT INTO delegations(parent_run_id,parent_generation,step_key,ordinal,child_run_id,created_at)
+          VALUES (?,?,?,?,?,?)`, parent.id, generation, stepKey, ordinal, child.id, now);
+        this.append(parent.threadId, parent.id, now, { type: 'delegation.created', delegation: {
+          parentRunId: parent.id, generation, stepKey, ordinal, childRunId: child.id, createdAt: now, resolvedAt: null,
+        } });
+        return child;
+      });
+      const seal = this.run('UPDATE fanouts SET fanout_sealed=1 WHERE parent_run_id=? AND generation=?',
+        parent.id, generation);
+      if (!seal.changes) throw new RuntimeError('conflict');
       this.transition(parent, 'waiting_for_child', now);
-      return child;
+      return scheduled;
     });
+    return Array.isArray(input) ? children : children[0]!;
   }
 
-  private resolve(parent: Run, edge: Delegation, now: number) {
+  private resolve(parent: Run, edge: GenerationDelegation, now: number) {
     const change = this.run(`UPDATE delegations SET resolved_at=?
-      WHERE parent_run_id=? AND child_run_id=? AND resolved_at IS NULL`, now, parent.id, edge.childRunId);
+      WHERE parent_run_id=? AND parent_generation=? AND step_key=? AND child_run_id=? AND resolved_at IS NULL`,
+    now, parent.id, edge.generation, edge.stepKey, edge.childRunId);
     if (!change.changes) throw new RuntimeError('conflict');
     this.append(parent.threadId, parent.id, now, {
       type: 'delegation.resolved', delegation: { ...edge, resolvedAt: now },
     });
-  }
-
-  hasOrphans() {
-    return !!this.get(`SELECT 1 FROM runs r WHERE
-      (status='waiting_for_child' AND NOT EXISTS (
-        SELECT 1 FROM delegations d JOIN runs c ON c.id=d.child_run_id AND c.parent_run_id=r.id
-        WHERE d.parent_run_id=r.id AND d.resolved_at IS NULL))
-      OR (status IN ('queued','running') AND parent_run_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM delegations d JOIN runs p ON p.id=d.parent_run_id
-        WHERE d.child_run_id=r.id AND d.resolved_at IS NULL AND p.status='waiting_for_child'))
-      LIMIT 1`);
   }
 
   private recover(run: Run, now: number) {
@@ -221,31 +268,64 @@ export class RuntimeStore extends Services {
       const expired = this.db.prepare(`SELECT id FROM runs r LEFT JOIN leases l ON l.run_id=r.id
         WHERE status='running' AND (l.run_id IS NULL OR l.expires_at<=?) LIMIT 128`).all(now);
       for (const row of expired) this.recover(this.getRun(String(row.id)), now);
-      const ready = this.many(DelegationSchema, delegations + ` WHERE resolved_at IS NULL
-        AND EXISTS (SELECT 1 FROM runs WHERE id=delegations.parent_run_id AND status='waiting_for_child')
-        AND EXISTS (SELECT 1 FROM runs WHERE id=delegations.child_run_id
-          AND status IN ('succeeded','failed','cancelled')) LIMIT 128`);
-      for (const edge of ready) {
-        const parent = this.getRun(edge.parentRunId);
-        const child = this.getRun(edge.childRunId);
-        this.resolve(parent, edge, now);
-        if (child.status === 'succeeded') this.transition(parent, 'queued', now);
-        else {
-          if (child.errorCode === 'invalid_response')
-            this.run('DELETE FROM routine_items WHERE run_id=?', parent.id);
-          this.transition(parent, 'failed', now, child.status === 'cancelled' ? 'child_cancelled' : 'child_failed');
-        }
+      const ready = this.db.prepare(`SELECT parent_run_id, generation FROM open_fanouts f WHERE EXISTS (
+        SELECT 1 FROM delegations d JOIN runs c ON c.id=d.child_run_id
+        WHERE d.parent_run_id=f.parent_run_id AND d.parent_generation=f.generation
+          AND d.resolved_at IS NULL AND c.status IN ('succeeded','failed','cancelled')) LIMIT 128`).all();
+      let consumed = 0;
+      for (const set of ready) {
+        const parent = this.getRun(String(set.parent_run_id));
+        // An earlier failure in this sweep may already have cancelled the subtree.
+        if (parent.status === 'waiting_for_child') consumed += this.settle(parent, Number(set.generation), now);
       }
-      return { recovered: expired.length, consumed: ready.length };
+      return { recovered: expired.length, consumed };
     });
+  }
+
+  private settle(parent: Run, generation: number, now: number, cancelling = false) {
+    const children = this.children(parent.id, generation);
+    const failed = children.find(({ child }) => child.status === 'failed' ||
+      (child.status === 'succeeded' && child.result === null))
+      ?? children.find(({ child }) => child.status === 'cancelled');
+    let consumed = 0;
+    for (const { edge, child } of children) {
+      if (edge.resolvedAt !== null) continue;
+      if (canTransition(child.status, 'cancelled')) {
+        if (!cancelling && !failed) continue;
+        this.cancel(child, now);
+      }
+      this.resolve(parent, edge, now);
+      consumed++;
+    }
+    const joined = this.get(`UPDATE fanouts AS f SET joined_at=?
+      WHERE parent_run_id=? AND generation=? AND fanout_sealed=1 AND joined_at IS NULL
+        AND EXISTS (SELECT 1 FROM open_fanouts o
+          WHERE o.parent_run_id=f.parent_run_id AND o.generation=f.generation)
+        AND NOT EXISTS (SELECT 1 FROM delegations d LEFT JOIN runs c
+          ON c.id=d.child_run_id AND c.parent_run_id=d.parent_run_id
+          WHERE d.parent_run_id=f.parent_run_id AND d.parent_generation=f.generation AND
+            (d.resolved_at IS NULL OR c.id IS NULL OR c.status NOT IN ('succeeded','failed','cancelled')))
+      RETURNING generation`, now, parent.id, generation);
+    if (!joined) {
+      if (cancelling || failed) throw new RuntimeError('conflict');
+      return consumed;
+    }
+    if (cancelling) this.transition(parent, 'cancelled', now);
+    else if (failed) {
+      if (failed.child.errorCode === 'invalid_response')
+        this.run('DELETE FROM routine_items WHERE run_id=?', parent.id);
+      this.transition(parent, 'failed', now, failed.child.status === 'cancelled' ? 'child_cancelled' : 'child_failed');
+    } else this.transition(parent, 'queued', now);
+    return consumed;
   }
 
   private cancel(run: Run, now: number): Run {
     if (!canTransition(run.status, 'cancelled')) return run;
-    for (const { edge, child } of this.children(run.id)) {
-      if (edge.resolvedAt !== null) continue;
-      this.cancel(child, now);
-      this.resolve(run, edge, now);
+    if (run.status === 'waiting_for_child') {
+      const set = this.get('SELECT generation FROM open_fanouts WHERE parent_run_id=?', run.id);
+      if (!set) throw new RuntimeError('conflict');
+      this.settle(run, Number(set.generation), now, true);
+      return this.getRun(run.id);
     }
     return this.transition(run, 'cancelled', now);
   }

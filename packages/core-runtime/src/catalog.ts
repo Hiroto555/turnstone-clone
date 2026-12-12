@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  BotSchema, DelegationSchema, HISTORY_BYTES, HISTORY_LIMIT, MessageSchema, RunSchema, ThreadSchema, http,
+  BotSchema, GenerationDelegationSchema, HISTORY_BYTES, HISTORY_LIMIT, MessageSchema, RunSchema, ThreadSchema, http,
   type ApiInput, type ApiOutput, type Message, type Run,
 } from '@turnstone/shared';
 import { Ledger, RuntimeError, hash, mask } from './database.js';
@@ -9,7 +9,7 @@ const runs = `SELECT id, thread_id threadId, bot_id botId, parent_run_id parentR
   status, attempt, available_at availableAt, result, error_code errorCode, created_at createdAt,
   updated_at updatedAt FROM runs`;
 export const delegations = `SELECT parent_run_id parentRunId, child_run_id childRunId,
-  step_key stepKey, created_at createdAt, resolved_at resolvedAt FROM delegations`;
+  parent_generation generation, ordinal, step_key stepKey, created_at createdAt, resolved_at resolvedAt FROM delegations`;
 const bots = 'SELECT id, name, instructions, model, provider, created_at createdAt FROM bots';
 const threads = 'SELECT id, bot_id botId, created_at createdAt FROM threads';
 const messages = 'SELECT id, thread_id threadId, run_id runId, role, content, created_at createdAt FROM messages';
@@ -62,7 +62,7 @@ export class Catalog extends Ledger {
       thread: this.thread(threadId),
       messages: this.many(MessageSchema, messages + ' WHERE thread_id=? ORDER BY rowid', threadId),
       runs: this.many(RunSchema, runs + ' WHERE thread_id=? ORDER BY rowid', threadId),
-      delegations: this.many(DelegationSchema, delegations +
+      delegations: this.many(GenerationDelegationSchema, delegations +
         ' WHERE parent_run_id IN (SELECT id FROM runs WHERE thread_id=?) ORDER BY rowid', threadId),
       cursor: Number(this.get('SELECT max(id) id FROM events WHERE thread_id=?', threadId)!.id),
     }), true);

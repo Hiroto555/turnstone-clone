@@ -70,17 +70,14 @@ export class Ledger {
     this.db = new DatabaseSync(path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000');
-      const version = this.get('PRAGMA user_version')?.user_version;
-      if ((version === 0 && !this.get('SELECT 1 FROM sqlite_schema LIMIT 1')) ||
-        (version === 1 && !this.get("SELECT 1 FROM sqlite_schema WHERE name='crash_recoveries'"))) {
-        // The canonical DDL is transactional and additive on earlier v1 profiles.
-        this.db.exec(readSchema());
-      } else if (version !== 1) {
-        throw new Error('unsupported_schema');
-      }
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
+      const version = this.schemaVersion();
       if (this.get('PRAGMA journal_mode=WAL')?.journal_mode !== 'wal') throw new Error('wal_required');
       this.db.exec('PRAGMA synchronous=FULL');
+      this.migrate(version);
+      // Protect the writer connection; independent repairs are checked by hasOrphans().
+      this.db.exec(`CREATE TEMP TRIGGER keep_edges BEFORE DELETE ON delegations
+        BEGIN SELECT RAISE(ABORT, 'immutable_edge'); END`);
       // SQLite appends rowid to the index, allowing a backwards bounded resume on existing v1 profiles.
       this.db.exec("CREATE INDEX IF NOT EXISTS recent_replies ON messages(thread_id) WHERE role='assistant'");
       // DatabaseSync blocks the entire event loop, including other runs' heartbeats.
@@ -89,6 +86,57 @@ export class Ledger {
       this.close();
       throw error;
     }
+  }
+
+  private schemaVersion() {
+    const version = this.get('PRAGMA user_version')!.user_version;
+    if (version === 0 && !this.get('SELECT 1 FROM sqlite_schema LIMIT 1')) return 0;
+    if (version === 1) return 1;
+    if (version === 2 && this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fanouts'")) return 2;
+    throw new Error('unsupported_schema');
+  }
+
+  private migrate(initialVersion: number) {
+    const hasRecovery = () => this.get(`SELECT count(*) n FROM sqlite_schema WHERE type='table'
+      AND name IN ('lease_processes','crash_recoveries')`)!.n === 2;
+    if (initialVersion === 2 && hasRecovery()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const version = this.schemaVersion();
+      // Reuse the frozen v1 DDL under our writer lock, never its version or indexes on v2.
+      if (version === 0 || !hasRecovery()) {
+        const section = version === 0
+          ? /BEGIN IMMEDIATE;([\s\S]+)COMMIT;/
+          : /(CREATE TABLE IF NOT EXISTS lease_processes[\s\S]+?)CREATE TABLE IF NOT EXISTS idempotency_keys/;
+        const ddl = section.exec(readSchema())?.[1];
+        if (!ddl) throw new Error('invalid_schema');
+        this.db.exec(ddl);
+      }
+      if (version < 2) {
+        this.db.exec(readFileSync(new URL(import.meta.resolve('@turnstone/shared/migrations/002-fanouts.sql')), 'utf8'));
+        if (this.get('PRAGMA foreign_key_check') || this.hasOrphans() || this.get(`SELECT 1 FROM runs c
+          LEFT JOIN delegations d ON d.child_run_id=c.id WHERE c.parent_run_id IS NOT NULL AND
+          (d.child_run_id IS NULL OR (d.resolved_at IS NOT NULL AND c.status NOT IN ('succeeded','failed','cancelled')))
+          LIMIT 1`)) throw new Error('invalid_delegations');
+        this.db.exec('PRAGMA user_version=2');
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  hasOrphans() {
+    return !!this.get(`SELECT 1 FROM runs r WHERE
+      (status='waiting_for_child' AND NOT EXISTS (
+        SELECT 1 FROM open_fanouts WHERE parent_run_id=r.id))
+      OR (status IN ('queued','running','waiting_for_child') AND parent_run_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM delegations d JOIN open_fanouts f ON f.parent_run_id=d.parent_run_id
+          AND f.generation=d.parent_generation WHERE d.child_run_id=r.id AND d.resolved_at IS NULL))
+      UNION ALL SELECT 1 FROM fanouts f WHERE joined_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM open_fanouts o WHERE o.parent_run_id=f.parent_run_id AND o.generation=f.generation)
+      LIMIT 1`);
   }
 
   close() {
