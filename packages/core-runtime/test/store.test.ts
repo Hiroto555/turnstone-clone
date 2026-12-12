@@ -272,6 +272,17 @@ it('counts each dead generation once in a sliding five-minute window and enforce
   expect(store.claim('late')).toBeUndefined();
 });
 
+const desktop = { mainPid: process.ppid };
+
+it('rejects a late startup from a different parent without fencing the healthy replacement', () => {
+  const path = join(profile(), 'runtime.sqlite');
+  const current = new RuntimeStore(path, undefined, desktop);
+  onTestFinished(() => current.close());
+  const pending = current.startRun('pending', seed(current).input);
+  expect(() => new RuntimeStore(path, undefined, { mainPid: process.pid })).toThrow('stale_parent');
+  expect(current.claim('worker')).toMatchObject({ runId: pending.id, attempt: 1 });
+});
+
 it('fences a suspended desktop before its first post-expiry sweep and between recovery and claim', () => {
   let now = 1000;
   class Desktop extends RuntimeStore {
@@ -279,13 +290,13 @@ it('fences a suspended desktop before its first post-expiry sweep and between re
   }
   const dir = profile();
   const path = join(dir, 'runtime.sqlite');
-  const old = new Desktop(path, undefined, 'desktop');
+  const old = new Desktop(path, undefined, desktop);
   const { input, step } = seed(old);
   old.startRun('parent', input);
   const child = old.delegate(old.claim('worker')!, step);
   const first = old.claim('worker')!;
   expect(first).toMatchObject({ runId: child.id, attempt: 1 });
-  const current = new Desktop(path, undefined, 'desktop');
+  const current = new Desktop(path, undefined, desktop);
   onTestFinished(() => current.close());
   const db = database(dir);
   const owner = () => db.prepare('SELECT generation FROM lease_processes WHERE run_id=?').get(child.id);
@@ -319,11 +330,11 @@ it('fences a suspended desktop before its first post-expiry sweep and between re
 
 it('lets a retiring desktop release its own live lease without waiting for expiry', () => {
   const path = join(profile(), 'runtime.sqlite');
-  const old = new RuntimeStore(path, undefined, 'desktop');
+  const old = new RuntimeStore(path, undefined, desktop);
   onTestFinished(() => old.close());
   const run = old.startRun('release', seed(old).input);
   const first = old.claim('worker')!;
-  const current = new RuntimeStore(path, undefined, 'desktop');
+  const current = new RuntimeStore(path, undefined, desktop);
   onTestFinished(() => current.close());
   old.retry(first);
   expect(old.claim('worker')).toBeUndefined();
@@ -332,7 +343,7 @@ it('lets a retiring desktop release its own live lease without waiting for expir
 
 it('prevents a retired desktop from claiming a scan or publishing a late scan result', () => {
   const path = join(profile(), 'runtime.sqlite');
-  const old = new RuntimeStore(path, undefined, 'desktop');
+  const old = new RuntimeStore(path, undefined, desktop);
   onTestFinished(() => old.close());
   const { threadId, child } = seed(old);
   const watch = old.createRoutine('watch', {
@@ -340,7 +351,7 @@ it('prevents a retired desktop from claiming a scan or publishing a late scan re
   });
   const scan = old.routines.claim(old.routines.due(watch.nextRunAt)[0]!, watch.nextRunAt + watch.intervalMs);
   if (!scan) throw new Error('claim failed');
-  const current = new RuntimeStore(path, undefined, 'desktop');
+  const current = new RuntimeStore(path, undefined, desktop);
   expect(old.routines.enqueue(scan, 1, 'late')).toBe(false);
   old.routines.success(scan, scan.nextRunAt);
   expect(current.listRoutines()[0]?.lastSuccessAt).toBeNull();

@@ -110,6 +110,7 @@ it('keeps the bearer on private IPC, fences dead children and waits for stop bef
   const supervisor = new Supervisor('/profile');
   supervisor.start();
   const start = first.send.mock.calls[0]![0];
+  expect(vi.mocked(fork).mock.calls[0]![2]?.env?.TURNSTONE_MAIN_PID).toBe(String(process.pid));
   expect(start).toEqual({ type: 'start', token: expect.stringMatching(/^[a-f0-9]{64}$/), dataDir: '/profile' });
   expect(JSON.stringify(vi.mocked(fork).mock.calls)).not.toContain(start.token);
   first.emit('message', { type: 'ready', port: -1 });

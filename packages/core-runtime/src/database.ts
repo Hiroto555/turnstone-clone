@@ -82,7 +82,7 @@ export class Ledger {
   private stalledSince: number | undefined;
   private lastCheckpointed = 0;
 
-  constructor(path: string, private readonly mode: 'shared' | 'desktop' = 'shared') {
+  constructor(path: string, private readonly desktop?: { mainPid: number }) {
     this.db = new DatabaseSync(path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000');
@@ -100,14 +100,17 @@ export class Ledger {
       this.db.exec(`CREATE INDEX IF NOT EXISTS start_run_receipts
         ON idempotency_keys(CAST(json_extract(response, '$.id') AS TEXT)) WHERE scope='startRun'`);
       this.generation = randomUUID();
-      if (mode === 'desktop') {
-        // Publish before starting the worker. Never clear on close: an older fork can wake after us.
+      if (desktop) this.transaction(() => {
+        // An orphan can receive a queued start after its replacement is ready.
+        // Check under the writer lock so no replacement can publish between check and write.
+        if (desktop.mainPid !== process.ppid || desktop.mainPid <= 0) throw new Error('stale_parent');
+        process.kill(desktop.mainPid, 0);
         this.db.exec(`CREATE TABLE IF NOT EXISTS desktop_owner (
           singleton INTEGER PRIMARY KEY CHECK (singleton=1), generation TEXT NOT NULL
         ) STRICT`);
         this.run(`INSERT INTO desktop_owner VALUES (1,?)
           ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation`, this.generation);
-      }
+      });
       // DatabaseSync blocks the entire event loop, including other runs' heartbeats.
       this.db.exec('PRAGMA busy_timeout=5');
     } catch (error) {
@@ -118,7 +121,7 @@ export class Ledger {
 
   // Check inside the same BEGIN IMMEDIATE as the claim, not just when a sweep starts.
   protected canClaim() {
-    return this.mode === 'shared' || !!this.get('SELECT 1 FROM desktop_owner WHERE generation=?', this.generation);
+    return !this.desktop || !!this.get('SELECT 1 FROM desktop_owner WHERE generation=?', this.generation);
   }
 
   private schemaVersion() {

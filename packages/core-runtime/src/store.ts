@@ -32,10 +32,10 @@ export class StaleLease extends RuntimeError {
 export class RuntimeStore extends Services {
   readonly leaseMs: number;
 
-  constructor(path: string, leaseMs = 30_000, mode: 'shared' | 'desktop' = 'shared') {
+  constructor(path: string, leaseMs = 30_000, desktop?: { mainPid: number }) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 3 || leaseMs > 2_147_483_647)
       throw new RangeError('invalid_lease');
-    super(path, mode);
+    super(path, desktop);
     this.leaseMs = leaseMs;
   }
 

@@ -65,7 +65,8 @@ export class Supervisor {
     const token = randomBytes(32).toString('hex');
     const child = fork(join(import.meta.dirname, 'core.mjs'), [], {
       execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-      env: { ELECTRON_RUN_AS_NODE: '1', PATH: process.env.PATH, HOME: process.env.HOME,
+      env: { ELECTRON_RUN_AS_NODE: '1', TURNSTONE_MAIN_PID: String(process.pid),
+        PATH: process.env.PATH, HOME: process.env.HOME,
         SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE },
     });
     this.child = child;
