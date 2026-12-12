@@ -1,4 +1,8 @@
 import { expect, it, vi } from 'vitest';
+import { Auth } from '../src/auth.js';
+import { app } from 'electron';
+
+const stop = vi.hoisted(() => vi.fn());
 
 const { ready, signalReady, loadFile, windows, webContents } = vi.hoisted(() => {
   let signalReady!: () => void;
@@ -8,11 +12,11 @@ const { ready, signalReady, loadFile, windows, webContents } = vi.hoisted(() => 
 });
 
 vi.mock('../src/supervisor.js', () => ({
-  Supervisor: class { start = vi.fn() },
+  Supervisor: class { start = vi.fn(); stop = stop },
 }));
 
 vi.mock('electron', () => ({
-  app: { whenReady: () => ready, on: vi.fn(), requestSingleInstanceLock: () => true,
+  app: { whenReady: () => ready, on: vi.fn(), exit: vi.fn(), requestSingleInstanceLock: () => true,
     getVersion: () => '1', getPath: () => '/profile' },
   safeStorage: {},
   session: { defaultSession: {
@@ -48,4 +52,25 @@ it('finishes evaluating the entry point before Electron signals ready', async ()
       preload: expect.stringMatching(/preload\.cjs$/),
     },
   }));
+});
+
+it('aborts the broker before draining and does not exit during drain or ordinary navigation', async () => {
+  await import('../src/main.js');
+  signalReady();
+  await ready;
+  let finish!: () => void;
+  const drain = vi.spyOn(Auth.prototype, 'dispose').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  webContents.on.mock.calls.find(([name]) => name === 'did-start-navigation')![1]();
+  expect(drain).not.toHaveBeenCalled();
+  const quit = vi.mocked(app.on).mock.calls.find(([name]) => String(name) === 'before-quit')![1] as
+    (event: { preventDefault(): void }) => void;
+  quit({ preventDefault: vi.fn() });
+  quit({ preventDefault: vi.fn() });
+  expect(stop).toHaveBeenCalledOnce();
+  expect(stop).toHaveBeenCalledBefore(drain);
+  expect(drain).toHaveBeenCalledOnce();
+  await Promise.resolve();
+  expect(app.exit).not.toHaveBeenCalled();
+  finish();
+  await vi.waitFor(() => expect(app.exit).toHaveBeenCalledExactlyOnceWith(0));
 });

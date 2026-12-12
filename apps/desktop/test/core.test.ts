@@ -3,45 +3,141 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { build } from 'vite';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { serve, type Broker } from '../src/broker.js';
+import { Auth, Vault } from '../src/auth.js';
+import { OpenAIProvider, GitHubPullRequestReader, CodexProvider } from '../../../packages/providers/src/index.js';
 import { callCore } from '../src/runtime.js';
 
-it('rejects missing, changed and reused model approvals on the private channel', async () => {
+function privateChannel(decide: Broker['approve'], model?: Broker['stream']) {
   const events = new EventEmitter();
+  const values = new Map<string, unknown>();
+  const replies: unknown[] = [];
   const child = Object.assign(events, {
     connected: true,
-    send(message: { type: string; id: string }, sent: () => void) {
-      if (message.type !== 'value') events.emit(message.id, message.type);
+    send(message: { type: string; id: string; value?: unknown }, sent: () => void) {
+      replies.push(message);
+      if (message.type === 'value') values.set(message.id, message.value);
+      else events.emit(message.id, message.type);
       sent();
     },
   });
-  const stream = vi.fn<Broker['stream']>(async function* () {
+  const stream = vi.fn<Broker['stream']>(model ?? async function* () {
     yield { type: 'done', text: 'OK' } as const;
   });
   const dispose = serve(child as unknown as ChildProcess, {
-    approve: async () => true, stream, listOpen: vi.fn(), get: vi.fn(),
+    approve: decide, stream, listOpen: vi.fn(), get: vi.fn(),
   });
-  async function request(data: object) {
+  onTestFinished(dispose);
+  async function request(data: object, receive?: (value: unknown) => void) {
     const id = randomUUID();
     const reply = once(events, id);
     events.emit('message', { id, provider: 'openai', ...data });
-    return (await reply)[0];
+    const [result] = await reply;
+    receive?.(values.get(id));
+    return result;
   }
   const input = { runId: 'r', model: 'model', messages: [{ role: 'user', content: 'hi' }] };
   const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-  const approve = { type: 'approve', hash, runId: input.runId, attempt: 1 };
-  const turn = { type: 'model', input };
+  function attempt(attempt: number) {
+    const binding = { approvalId: randomUUID(), operation: 'provider:openai', hash, runId: input.runId, attempt };
+    const turn = { ...binding, type: 'model', input, expires: undefined as unknown };
+    const approve = () => request({ ...binding, type: 'approve' }, permit => {
+      if (permit) {
+        expect(permit).toMatchObject({ ...binding, provider: 'openai', expires: expect.any(Number) });
+        turn.expires = (permit as { expires: number }).expires;
+      }
+    });
+    return { approve, turn };
+  }
+  return { request, input, stream, attempt, replies };
+}
+
+it('rejects missing, changed and reused model approvals on the private channel', async () => {
+  const { request, input, stream, attempt } = privateChannel(async () => true);
+  const { approve, turn } = attempt(1);
   expect(await request(turn)).toBe('failed');
-  expect(await request(approve)).toBe('end');
+  expect(await approve()).toBe('end');
   expect(await request({ ...turn, input: { ...input, model: 'different' } })).toBe('failed');
   expect(await request(turn)).toBe('failed');
-  expect(await request(approve)).toBe('end');
-  expect(await request(turn)).toBe('end');
-  expect(await request(turn)).toBe('failed');
+  const next = attempt(2);
+  expect(await next.approve()).toBe('end');
+  expect(await request(next.turn)).toBe('end');
+  expect(await request(next.turn)).toBe('failed');
   expect(stream).toHaveBeenCalledOnce();
-  dispose();
+});
+
+it.each([true, false])('fences late approval 1 after attempt 2 decision: %s', async allowed => {
+  const decisions = new Map<number, (ok: boolean) => void>();
+  const { request, stream, attempt } = privateChannel(({ attempt }) =>
+    new Promise(resolve => decisions.set(attempt, resolve)));
+  const first = attempt(1);
+  const second = attempt(2);
+  const old = first.approve();
+  const current = second.approve();
+  decisions.get(2)!(allowed);
+  expect(await current).toBe('end');
+  decisions.get(1)!(true);
+  expect(await old).toBe('failed');
+  expect(await first.approve()).toBe('failed');
+  expect(await request({ ...first.turn, expires: second.turn.expires })).toBe('failed');
+  for (const change of [{ approvalId: first.turn.approvalId }, { attempt: 1 }, { runId: 'other' },
+    { provider: 'chatgpt', operation: 'provider:chatgpt' }, { hash: '0'.repeat(64) }, { expires: 123 }]) {
+    expect(await request({ ...second.turn, ...change })).toBe('failed');
+  }
+  const results = await Promise.all([request(second.turn), request(second.turn)]);
+  expect(results.sort()).toEqual(allowed ? ['end', 'failed'] : ['failed', 'failed']);
+  expect(stream).toHaveBeenCalledTimes(allowed ? 1 : 0);
+});
+
+it('rejects a replay after expiry and normalizes field order before hashing', async () => {
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+  onTestFinished(() => { clock.mockRestore(); });
+  const { request, stream, input, attempt } = privateChannel(async () => true);
+  const first = attempt(1);
+  await first.approve();
+  clock.mockReturnValue(30_100);
+  expect(await request(first.turn)).toBe('failed');
+  const second = attempt(2);
+  await second.approve();
+  expect(await request({ ...second.turn, input: { messages: input.messages, model: input.model, runId: 'r' } }))
+    .toBe('end');
+  expect(stream).toHaveBeenCalledOnce();
+});
+
+it('reads the vault only for a matching turn and keeps the marker out of request bodies and fork replies', async () => {
+  const marker = 'SyntheticOnly_8F93B55C';
+  const key = 'sk-' + marker;
+  const vault = new Vault('/unused', {} as never);
+  const read = vi.spyOn(vault, 'read').mockReturnValue(key);
+  const auth = new Auth(vault, '/unused', {
+    confirm: vi.fn(), readText: vi.fn(), clear: vi.fn(), openExternal: vi.fn(),
+  }, async () => ({ OpenAIProvider, CodexProvider, GitHubPullRequestReader }));
+  const fetch = vi.fn().mockResolvedValue(new Response([
+    { type: 'response.output_text.delta', delta: 's' },
+    { type: 'response.output_text.delta', delta: 'k-' + marker },
+    { type: 'response.completed', response: { status: 'completed' } },
+  ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  }));
+  vi.stubGlobal('fetch', fetch);
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const { attempt, request, replies } = privateChannel(async () => true, auth.stream.bind(auth));
+  const { approve, turn } = attempt(1);
+  expect(await approve()).toBe('end');
+  expect(await request({ ...turn, runId: 'other' })).toBe('failed');
+  expect(await request({ ...turn, provider: 'chatgpt', operation: 'provider:chatgpt' })).toBe('failed');
+  expect(read).not.toHaveBeenCalled();
+  expect(await request(turn)).toBe('end');
+  expect(read).toHaveBeenCalledExactlyOnceWith('openai');
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('https://api.openai.com/v1/responses', expect.objectContaining({
+    redirect: 'error', headers: expect.objectContaining({ Authorization: 'Bearer ' + key }),
+  }));
+  expect(fetch.mock.calls[0]![1].body).not.toContain(marker);
+  expect(JSON.stringify(replies)).not.toContain(marker);
+  expect(replies).toContainEqual(expect.objectContaining({ value: { type: 'done', text: '[非表示]' } }));
 });
 
 it('connects file Brain, per-attempt consent and scheduled child delivery through a real fork', async () => {
@@ -67,6 +163,7 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   });
   const approvals: string[] = [];
   const calls: string[] = [];
+  const marker = 'SyntheticOnly_8F93B55C';
   let limitedAt = 0;
   const broker: Broker = {
     async approve({ provider }) {
@@ -75,6 +172,12 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
     },
     async *stream(provider, input) {
       calls.push(provider + ':' + JSON.stringify(input.messages));
+      if (calls.length === 3) {
+        yield { type: 'delta', text: 'reply client-' };
+        yield { type: 'delta', text: 'secret=' + marker };
+        yield { type: 'done', text: 'reply client-secret=' + marker };
+        return;
+      }
       yield { type: 'delta', text: provider };
       yield { type: 'done', text: provider + ' answer' };
     },
@@ -87,7 +190,7 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
         limitedAt = Date.now();
         throw Object.assign(new Error('private'), { code: 'rate_limit', retryAfterMs: 300_000 });
       }
-      return { repository, number, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
+      return { repository, number, title: 'Title token=' + marker, author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
     },
   };
   const dispose = serve(child, broker);
@@ -124,6 +227,23 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   expect(calls[0]).toMatch(/chatgpt:.*Shared context.*Title/);
   expect(calls[1]).toContain('chatgpt answer');
   expect(calls.join()).not.toMatch(/private body|Denied turn/);
+  for (const prompt of ['First', 'Follow up']) {
+    const next = await callCore(endpoint, 'startRun', [{ threadId, prompt }, randomUUID()]);
+    await vi.waitFor(async () => {
+      expect(await callCore(endpoint, 'getRun', [{ runId: next.id }])).toMatchObject({ status: 'succeeded' });
+    }, { timeout: 5000 });
+  }
+  expect(calls[3]).toContain('reply');
+  expect(calls.join()).not.toContain(marker);
+  const db = new DatabaseSync(join(directory, 'runtime.sqlite'), { readOnly: true });
+  try {
+    const events = db.prepare('SELECT payload FROM events ORDER BY id').all();
+    expect(JSON.stringify(events)).not.toContain(marker);
+    expect(events.map(row => JSON.parse(String(row.payload)).text).join('')).not.toContain(marker);
+    expect(JSON.stringify(db.prepare('SELECT * FROM messages').all())).not.toContain(marker);
+  } finally {
+    db.close();
+  }
   const now = Date.now();
   const limited = await callCore(endpoint, 'createRoutine', [{
     threadId, childBotId: sub.id, repository: 'example/limited', enabled: true, intervalMs: 60_000,

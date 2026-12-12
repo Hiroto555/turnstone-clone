@@ -70,19 +70,25 @@ function startup() {
     status: id => auth.status(id), signIn: id => auth.signIn(id), signOut: id => auth.signOut(id),
     listPullRequests: repo => auth.listPullRequests(repo),
   });
-  const disconnect = () => { stopStreams(); auth.dispose(); };
+  const disconnect = () => { stopStreams(); auth.cancelPending(); };
   let stopping = false;
-  app.on('before-quit', event => {
-    event.preventDefault();
+  function shutdown(failed: boolean) {
     if (stopping) return;
     stopping = true;
-    disconnect();
-    void core.stop().finally(() => app.exit());
+    stopStreams();
+    // stop() aborts the private broker synchronously before Codex begins draining.
+    void Promise.allSettled([core.stop(), auth.dispose()]).then(results => {
+      app.exit(failed || results.some(result => result.status === 'rejected') ? 1 : 0);
+    });
+  }
+  app.on('before-quit', event => {
+    event.preventDefault();
+    shutdown(false);
   });
-  app.on('activate', () => { if (!window) void openWindow(disconnect); });
+  app.on('activate', () => { if (!window && !stopping) void openWindow(disconnect); });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   core.start();
-  return openWindow(disconnect);
+  return openWindow(disconnect).catch(() => shutdown(true));
 }
 
 // Electron emits ready only after the ESM entry point finishes evaluating.

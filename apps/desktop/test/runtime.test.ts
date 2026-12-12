@@ -66,6 +66,23 @@ it('keeps repository DTOs valid after masking without losing short names or rout
 const frame = (id: number, text: string) => 'id: ' + id + '\r\nevent: run.delta\r\ndata: ' +
   JSON.stringify({ type: 'run.delta', threadId: 't', runId: 'r', attempt: 1, id, text, createdAt: 0 }) + '\r\n\r\n';
 
+it('preserves split credential context through replay and bearer rotation on Core restart', async () => {
+  const marker = 'SyntheticOnly_8F93B55C';
+  const fetch = vi.fn().mockResolvedValueOnce(new Response(frame(1, 'Bea'), { headers }))
+    .mockResolvedValueOnce(new Response(frame(1, 'Bea') + frame(2, 'rer ' + marker), { headers }));
+  vi.stubGlobal('fetch', fetch);
+  const controller = new AbortController();
+  const notices: Notice[] = [];
+  await follow(() => ({ ...endpoint, token: fetch.mock.calls.length ? 'new-server' : 'previous-server' }),
+    't', 0, controller.signal, notice => {
+      notices.push(notice);
+      if ('event' in notice && notice.event.id === 2) controller.abort();
+    });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(notices.filter(n => 'event' in n)).toHaveLength(2);
+  expect(JSON.stringify(notices)).not.toContain(marker);
+});
+
 it('uses only authenticated loopback requests, forbids redirects and validates both directions', async () => {
   const input = { name: 'A', instructions: 'one', provider: 'mock', model: 'mock' };
   const output = { ...input, id: 'b', createdAt: 1, instructions: 'only-main' };

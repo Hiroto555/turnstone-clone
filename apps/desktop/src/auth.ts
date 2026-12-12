@@ -61,6 +61,7 @@ export class Vault {
 
 interface Codex {
   stream?: Model['stream'];
+  drain(): Promise<void>;
   status(): Promise<AuthStatus>;
   signIn(signal: AbortSignal): Promise<AuthStatus>;
   signOut(): Promise<AuthStatus>;
@@ -81,6 +82,7 @@ interface Native {
 
 export class Auth {
   private codex?: Codex;
+  private disposal?: Promise<void>;
   private github?: GitHubReader;
   private readonly pending = new Map<Provider, AbortController>();
 
@@ -94,6 +96,7 @@ export class Auth {
 
   private async client() {
     const { CodexProvider } = await this.load();
+    if (this.disposal) throw new Error('Unavailable');
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
     return this.codex ??= new CodexProvider({
       codexHome: this.home,
@@ -111,6 +114,7 @@ export class Auth {
   }
 
   async signIn(provider: Provider): Promise<AuthStatus> {
+    if (this.disposal) throw new Error('Unavailable');
     if (this.pending.has(provider)) throw new Error('Busy');
     const request = new AbortController();
     this.pending.set(provider, request);
@@ -145,17 +149,39 @@ export class Auth {
     return { provider, status: 'signed_out' };
   }
 
-  dispose() {
+  cancelPending() {
     for (const pending of this.pending.values()) pending.abort();
+  }
+
+  dispose() {
+    return this.disposal ??= this.shutdown();
+  }
+
+  private async shutdown() {
+    this.cancelPending();
+    if (!this.codex) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.codex.drain(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Codex shutdown timed out')), 2_500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async *stream(provider: 'openai' | 'chatgpt', input: ProviderRequest, signal: AbortSignal) {
     if (provider === 'chatgpt') {
       const client = await this.client();
+      signal.throwIfAborted();
       if (!client.stream) throw new Error('Unavailable');
       yield* client.stream(input, signal);
     } else {
       const { OpenAIProvider } = await this.load();
+      signal.throwIfAborted();
       if (!OpenAIProvider) throw new Error('Unavailable');
       const client = new OpenAIProvider({ apiKey: async () => this.vault.read('openai') });
       yield* client.stream(input, signal);

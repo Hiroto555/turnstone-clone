@@ -30,23 +30,37 @@ async function* request(operation, signal) {
   }
 }
 
+// Worker passes the same, attempt-local signal to approve and stream.
+const permits = new WeakMap();
+
 function model(provider) {
   return {
     id: provider,
     async *stream(input, signal) {
-      for await (const event of request({ type: 'model', provider, input }, signal)) {
+      signal.throwIfAborted();
+      const permit = permits.get(signal);
+      permits.delete(signal);
+      if (!permit || permit.provider !== provider || permit.runId !== input.runId) throw new Error('approval_required');
+      for await (const event of request({ type: 'model', ...permit, input }, signal)) {
         yield ProviderEventSchema.parse(event);
       }
     },
   };
 }
 
-async function approve({ runId, action, inputHash, attempt }, signal) {
+async function approve({ id: approvalId, runId, action, inputHash, attempt }, signal) {
   if (action === 'provider:mock') return true; // No external action.
   if (!['provider:chatgpt', 'provider:openai'].includes(action)) return false;
   const provider = action.slice('provider:'.length);
-  const op = { type: 'approve', provider, runId, attempt, hash: inputHash };
-  for await (const accepted of request(op, signal)) return accepted === true;
+  const binding = { approvalId, provider, runId, attempt, operation: action, hash: inputHash };
+  for await (const permit of request({ type: 'approve', ...binding }, signal)) {
+    signal.throwIfAborted();
+    if (!Number.isFinite(permit?.expires) || !Object.entries(binding).every(([key, value]) => permit[key] === value)) {
+      return false;
+    }
+    permits.set(signal, { ...binding, expires: permit.expires });
+    return true;
+  }
   return false;
 }
 
