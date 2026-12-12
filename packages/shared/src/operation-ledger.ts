@@ -87,7 +87,9 @@ export class OperationLedger {
       if (this.#ownsConnection) {
         this.#db.exec('PRAGMA busy_timeout=100');
         enableWal(this.#db);
-        this.#db.exec('PRAGMA synchronous=FULL');
+        // A peer may still own the WAL writer during schema setup or the first
+        // claim. Wait inside SQLite, never replay a statement or external send.
+        this.#db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000');
       } else if (this.#db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal'
           || this.#db.prepare('PRAGMA synchronous').get()?.synchronous !== 2) {
         throw new Error('wal_full_required');

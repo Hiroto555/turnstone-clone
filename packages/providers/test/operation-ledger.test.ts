@@ -138,6 +138,74 @@ it('allows exactly one external dispatch from two Node processes', async () => {
   expect(open().get(input.operationId)).toMatchObject(confirmed);
 });
 
+it.each(['initialization', 'claim'])('waits out a competing WAL writer during %s without replay', async phase => {
+  const log = join(dir, 'accepted');
+  const ready = phase === 'claim' ? open() : undefined;
+  // Hold the write lock in another process: a timer in this process cannot
+  // release it while DatabaseSync is waiting. Both sides then race the same ID.
+  const source = `
+    import { appendFileSync } from 'node:fs';
+    import { DatabaseSync } from 'node:sqlite';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { OperationLedger } from '${new URL('../src/operation-ledger.ts', import.meta.url).href}';
+    const path = ${JSON.stringify(path)};
+    const owner = new DatabaseSync(path);
+    owner.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE');
+    process.stdout.write('locked');
+    await delay(350);
+    owner.exec('COMMIT');
+    const db = new OperationLedger(path);
+    const claim = db.claim(${JSON.stringify(input)});
+    if (claim) appendFileSync(${JSON.stringify(log)}, 'claimed;');
+    await claim?.dispatch(async () => {
+      appendFileSync(${JSON.stringify(log)}, 'sent;');
+      return ${JSON.stringify(confirmed)};
+    });
+    db.close();
+    owner.close();
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+    stdio: ['ignore', 'pipe', 'inherit'], timeout: 5_000,
+  });
+  const exit = once(child, 'exit');
+  try {
+    const [locked] = await Promise.race([once(child.stdout, 'data'), exit]);
+    expect(locked).toEqual(Buffer.from('locked'));
+    const db = ready ?? open();
+    const claim = db.claim(input);
+    if (claim) appendFileSync(log, 'claimed;');
+    await claim?.dispatch(async () => {
+      appendFileSync(log, 'sent;');
+      return confirmed;
+    });
+    expect(await exit).toEqual([0, null]);
+    expect(readFileSync(log, 'utf8')).toBe('claimed;sent;');
+    expect(db.get(input.operationId)).toMatchObject(confirmed);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await exit;
+  }
+});
+
+it('preserves the host writer timeout and grants no claim on exhausted contention', () => {
+  const db = new DatabaseSync(path);
+  const owner = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5');
+    const ledger = new OperationLedger(db);
+    owner.exec('BEGIN IMMEDIATE');
+    expect(() => ledger.claim(input)).toThrow(expect.objectContaining({ errcode: 5 }));
+    owner.exec('COMMIT');
+    expect(ledger.get(input.operationId)).toBeUndefined();
+    ledger.close();
+    expect(db.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(5);
+    expect(db.isTransaction).toBe(false);
+  } finally {
+    owner.close();
+    db.close();
+  }
+});
+
 it.skipIf(process.platform === 'win32').each([
   ['before', undefined, 0], ['claimed', 'uncertain', 0],
   ['accepted', 'uncertain', 1], ['committed', 'confirmed', 1],
