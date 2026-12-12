@@ -11,7 +11,7 @@ interface Approval { provider: Model; runId: string; attempt: number }
 export interface Broker {
   approve(request: Approval, signal: AbortSignal): Promise<boolean>;
   stream(provider: Model, input: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>;
-  listPullRequests(repository: string, signal: AbortSignal): Promise<PullRequest[]>;
+  listOpen(repository: string, signal: AbortSignal): AsyncIterable<PullRequest>;
 }
 
 // Private fork channel only. Codex login, refresh, logout and turns share the same client in Main.
@@ -22,8 +22,7 @@ export function serve(child: ChildProcess, broker: Broker) {
   async function dispatch(data: Record<string, unknown>, signal: AbortSignal, emit: (value: unknown) => Promise<void>) {
     if (data.type === 'pulls') {
       const repository = RepositorySchema.max(256).parse(data.repository);
-      const pulls = await broker.listPullRequests(repository, signal);
-      for (const pr of pulls) {
+      for await (const pr of broker.listOpen(repository, signal)) {
         signal.throwIfAborted();
         if (pr.repository !== repository) throw new Error();
         await emit(publicData(PullRequestSchema.parse({ ...pr, body: '' })));

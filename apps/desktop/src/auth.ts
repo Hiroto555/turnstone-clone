@@ -161,13 +161,20 @@ export class Auth {
     }
   }
 
-  async listPullRequests(repository: string, signal = AbortSignal.timeout(30_000)) {
+  async *listOpen(repository: string, signal: AbortSignal) {
     const { GitHubPullRequestReader } = await this.load();
     const reader = this.github ??= new GitHubPullRequestReader({ token: async () => this.vault.read('github') });
-    const pulls: PullRequest[] = [];
     for await (const pr of reader.listOpen(repository, signal)) {
-      if (pulls.length === 1000 || pr.repository !== repository) throw new Error('Invalid list');
-      pulls.push({ ...pr, body: '' });
+      if (pr.repository !== repository) throw new Error('Invalid list');
+      yield { ...pr, body: '' };
+    }
+  }
+
+  async listPullRequests(repository: string) {
+    const pulls: PullRequest[] = [];
+    for await (const pr of this.listOpen(repository, AbortSignal.timeout(30_000))) {
+      pulls.push(pr);
+      if (pulls.length === 1000) break;
     }
     return pulls;
   }

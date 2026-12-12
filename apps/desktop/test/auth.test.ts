@@ -26,6 +26,26 @@ function fixture() {
   return { storage, native, key, vault, auth };
 }
 
+it('limits the UI preview without truncating scheduled scans', async () => {
+  const { vault, native } = fixture();
+  class GitHubPullRequestReader {
+    async *listOpen(repository: string) {
+      for (let number = 1; number <= 1001; number++) {
+        yield { repository, number, title: 'Title', body: 'private', author: 'A', createdAt: 1, updatedAt: 2 };
+      }
+    }
+    get = vi.fn();
+  }
+  const auth = new Auth(vault, directory, native, async () => ({
+    CodexProvider: vi.fn() as never, GitHubPullRequestReader,
+  }));
+  expect(await auth.listPullRequests('a/b')).toHaveLength(1000);
+  const results = [];
+  for await (const pr of auth.listOpen('a/b', new AbortController().signal)) results.push(pr);
+  expect(results).toHaveLength(1001);
+  expect(results.at(-1)?.body).toBe('');
+});
+
 it.each(['unknown', 'basic_text', 'disabled'] as const)('refuses %s before reading clipboard', async backend => {
   const { storage, native, auth } = fixture();
   if (backend === 'disabled') vi.mocked(storage.isEncryptionAvailable).mockReturnValue(false);

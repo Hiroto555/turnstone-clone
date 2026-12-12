@@ -90,6 +90,7 @@ export function Routines({ api, thread, bots, openChat }: {
           </button>
         </div>
       </form>
+      {pulls?.length === 1000 && <small>プレビューは先頭 1,000 件までです。定期実行は全件を対象にします。</small>}
       {pulls && <PullList pulls={pulls}/>}
       <form className="schedule" onSubmit={e => {
         e.preventDefault();

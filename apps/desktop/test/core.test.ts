@@ -21,7 +21,7 @@ it('rejects missing, changed and reused model approvals on the private channel',
     yield { type: 'done', text: 'OK' } as const;
   });
   const dispose = serve(child as unknown as ChildProcess, {
-    approve: async () => true, stream, listPullRequests: vi.fn(),
+    approve: async () => true, stream, listOpen: vi.fn(),
   });
   async function request(data: object) {
     const id = randomUUID();
@@ -77,8 +77,8 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
       yield { type: 'delta', text: provider };
       yield { type: 'done', text: provider + ' answer' };
     },
-    async listPullRequests(repository) {
-      return [{ repository, number: 1, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 }];
+    async *listOpen(repository) {
+      yield { repository, number: 1, title: 'Title', author: 'A', body: 'private body', createdAt: 1, updatedAt: 2 };
     },
   };
   const dispose = serve(child, broker);
