@@ -9,3 +9,6 @@ export { ResumableConversation, type SessionTransport } from './conversation.js'
 export type { CodexOptions } from './codex-rpc.js';
 export { GitHubPullRequestReader, type GitHubOptions } from './github.js';
 export { PullRequestScheduler, type RoutineStore } from './routines.js';
+export { OperationLedger, operationId, type Operation, type OperationInput, type OperationLookup,
+  type OperationOutcome } from './operation-ledger.js';
+export * from './mcp-sandbox.js';
