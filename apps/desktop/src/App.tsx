@@ -114,8 +114,8 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     return () => { stopped = true; clearTimeout(timer); };
   }, [api, refresh]);
 
-  const canLeave = () => page !== 'brain' || !document.querySelector('[data-dirty=true]') ||
-    window.confirm('未保存の変更や競合した下書きを破棄しますか？');
+  const canLeave = () => !document.querySelector('[data-dirty=true]') ||
+    window.confirm(page === 'chat' ? '未送信のメッセージを破棄しますか？' : '未保存の変更や競合した下書きを破棄しますか？');
   const navigate = (next: Page) => {
     if (page !== next && !canLeave()) return;
     setPage(next);
@@ -129,7 +129,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     expand(false);
   };
   const addThread = async () => {
-    if (!bot || !api) return;
+    if (!bot || !api || !canLeave()) return;
     setBusy(true);
     setError(false);
     try {
@@ -173,7 +173,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         {bot && page !== 'settings' && <><span>/</span><b className="line">{bot.name}</b></>}
         {bot && (page === 'chat' || page === 'routines') && <div className="actions">
           {!!owned.length && <select aria-label="スレッド" value={selected?.id}
-            onChange={e => selectThread(e.target.value)}>
+            onChange={e => { if (canLeave()) selectThread(e.target.value); }}>
             {owned.map(t => <option key={t.id} value={t.id}>{time(t.createdAt)} · {t.id.slice(0, 6)}</option>)}
           </select>}
           <button onClick={addThread} disabled={busy || !online}><Icon name="plus"/>新規スレッド</button>
