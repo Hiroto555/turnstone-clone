@@ -19,6 +19,8 @@ it.each([1, 7, 101])('publishes all UTF-8 bytes with %i-byte writes and syncs in
     if (isTemp) {
       expect(dirname(String(name))).toBe(dirname(path));
       expect(flags).toBe('wx');
+      expect(mode).toBe(0o600);
+      if (process.platform !== 'win32') expect((await file.stat()).mode & 0o077).toBe(0);
       const write = file.write.bind(file);
       file.write = ((buffer: Buffer, offset: number, length: number) =>
         write(buffer, offset, Math.min(limit, length))) as FileHandle['write'];

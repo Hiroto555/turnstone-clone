@@ -33,6 +33,7 @@ it('rejects traversal, path-bearing scopes and extra routing fields at every pub
   const { store } = await fixture();
   const base = await store.read(shared);
   const scopes = [
+    ...['bot/one\\two', 'café', 'cafe\u0301', 'Ａ'].map(bot),
     ...['', '..', '../shared', '/tmp', 'a/b', 'a\\b', 'a\0', '%2e%2e', 'x'.repeat(129)].map(bot),
     { kind: 'shared', botId: 'a' } as BrainScope,
   ];

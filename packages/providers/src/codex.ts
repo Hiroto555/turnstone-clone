@@ -1,4 +1,4 @@
-import type { AuthStatus, ProviderRequest } from '@turnstone/shared';
+import { codexLoginUrl, type AuthStatus, type ProviderRequest } from '@turnstone/shared';
 import { CodexRpc, type CodexOptions } from './codex-rpc.js';
 import { abortable, invalid, object, ProviderError, StreamingProvider } from './stream.js';
 
@@ -11,11 +11,8 @@ async function login(rpc: CodexRpc, options: CodexOptions, signal: AbortSignal) 
   const start = await rpc.call('account/login/start', { type: 'chatgpt' });
   if (start.type !== 'chatgpt' || typeof start.loginId !== 'string' || !start.loginId ||
       typeof start.authUrl !== 'string') invalid();
-  const url = new URL(start.authUrl);
-  if (url.origin !== 'https://auth.openai.com' || url.username || url.password ||
-      url.pathname !== '/oauth/authorize') invalid();
   signal.throwIfAborted();
-  await abortable(options.openExternal(url.href), signal);
+  await abortable(options.openExternal(codexLoginUrl(start.authUrl)), signal);
   for (;;) {
     const { method, params } = await rpc.notification();
     if (method === 'account/login/completed' && params.loginId === start.loginId) {

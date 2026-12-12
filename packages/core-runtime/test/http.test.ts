@@ -1,27 +1,30 @@
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import type { BrainSnapshot } from '@turnstone/shared';
+import { http, sse, type BrainSnapshot } from '@turnstone/shared';
 import { RuntimeStore } from '../src/index.js';
 import { bot, headers, seed, serve } from './fixtures.js';
 
 it('requires loopback Host and Bearer on every route and rejects browser origins', async () => {
   const { port, url } = await serve();
-  for (const path of ['/v1/health', '/v1/events?threadId=test', '/v1/bots']) {
-    for (const h of [{}, { ...headers, Origin: 'https://example.org' }, { Authorization: 'Bearer invalid' }]) {
-      const response = await fetch(url + path, { headers: h });
+  const routes = [...Object.values(http), { method: sse.method, path: sse.path + '?threadId=test' }];
+  const wrongToken = headers.Authorization.replace(/.$/, last => last === '0' ? '1' : '0');
+  for (const { method, path } of routes) {
+    for (const h of [{}, { ...headers, Origin: 'https://example.org' }, { Authorization: 'Bearer invalid' },
+      { Authorization: wrongToken }]) {
+      const response = await fetch(url + path, { method, headers: h });
       expect(response.status).toBe(401);
       expect(response.headers.has('access-control-allow-origin')).toBe(false);
       expect(await response.json()).toEqual({ code: 'unauthorized' });
     }
+    const code = await new Promise<number | undefined>((resolve, reject) => {
+      request({ host: '127.0.0.1', port, method, path, headers: { ...headers, Host: 'invalid' } }, res => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject).end();
+    });
+    expect(code).toBe(401);
   }
-  const code = await new Promise<number | undefined>((resolve, reject) => {
-    request({ host: '127.0.0.1', port, path: '/v1/health', headers: { ...headers, Host: 'invalid' } }, res => {
-      res.resume();
-      resolve(res.statusCode);
-    }).on('error', reject).end();
-  });
-  expect(code).toBe(401);
 });
 
 it('enforces strict query, cursor, size, media and idempotency contracts', async () => {

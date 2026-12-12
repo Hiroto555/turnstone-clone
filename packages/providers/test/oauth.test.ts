@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { inspect } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { createLogger, OAuthOwner, type Exchange, type SecretStore, type StoredGrant } from '../src/index.js';
 
@@ -179,6 +180,21 @@ it.each(['basic_text', 'unknown', 'unavailable'] as const)('fails closed on %s',
   const owner = new OAuthOwner(store, async () => success, () => 1);
   await expect(owner.signIn('a', original)).rejects.toMatchObject({ code: 'unavailable' });
   expect(store.compareAndSwap).not.toHaveBeenCalled();
+});
+
+it('exposes only the generation when serializing cached or refreshed access', async () => {
+  const store = new Vault();
+  const owner = new OAuthOwner(store, async () => success, () => 0);
+  await owner.signIn('a', original);
+  const cached = await owner.access('a');
+  const refreshed = await owner.access('a', cached.generation);
+  expect(inspect(owner, { depth: null })).not.toContain(rotated.refreshToken);
+  expect(cached.accessToken).toBe(original.accessToken);
+  expect(refreshed.accessToken).toBe(rotated.accessToken);
+  for (const access of [cached, refreshed]) {
+    expect(JSON.parse(JSON.stringify(access))).toEqual({ generation: access.generation });
+    expect(inspect(access)).not.toContain(access.accessToken);
+  }
 });
 
 it('redacts before serialization, including cyclic structures, MCP headers, keys and raw errors', () => {

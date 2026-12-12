@@ -164,12 +164,14 @@ it('rejects missing or duplicate terminal events and sanitizes split secrets and
 
 it('binds one action to one approval, never to the permission to save a schedule', () => {
   const input: ProviderRequest = { runId: 'r', model: 'm', messages: [{ role: 'user', content: 'read' }] };
+  expect(() => new ApprovalGate('other', 1, 'provider:mock', input, true)).toThrow('approval_run_mismatch');
   const gate = new ApprovalGate('r', 1, 'provider:mock', input, true);
   expect(gate.request.schedule).toBe('saved');
   expect(gate.state).toBe('pending');
   expect(gate.consume(input)).toBe(false);
   expect(gate.decide('other', true)).toBe(false);
   expect(gate.decide(gate.request.id, true)).toBe(true);
+  expect(gate.consume({ ...input, runId: 'other' })).toBe(false);
   expect(gate.consume({ ...input, model: 'different' })).toBe(false);
   expect(gate.consume(input)).toBe(true);
   expect(gate.consume(input)).toBe(false);

@@ -1,4 +1,5 @@
-import type { AuthStatus, GitHubReader, PullRequest, ProviderRequest, Provider as Model } from '@turnstone/shared';
+import { codexLoginUrl, type AuthStatus, type GitHubReader, type PullRequest,
+  type ProviderRequest, type Provider as Model } from '@turnstone/shared';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,10 +17,14 @@ export class Vault {
     private readonly platform = process.platform,
   ) {}
 
-  private file(provider: Key) {
+  assertAvailable() {
     if (!this.storage.isEncryptionAvailable() ||
         (this.platform === 'linux' && !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6']
           .includes(this.storage.getSelectedStorageBackend()))) throw new Error('Unavailable');
+  }
+
+  private file(provider: Key) {
+    this.assertAvailable();
     return join(this.directory, provider + '.bin');
   }
 
@@ -92,12 +97,7 @@ export class Auth {
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
     return this.codex ??= new CodexProvider({
       codexHome: this.home,
-      openExternal: async value => {
-        const url = new URL(value);
-        if (url.origin !== 'https://auth.openai.com' || url.username || url.password ||
-            url.pathname !== '/oauth/authorize') throw new Error('Invalid login');
-        await this.native.openExternal(url.href);
-      },
+      openExternal: async value => this.native.openExternal(codexLoginUrl(value)),
     });
   }
 
@@ -125,6 +125,7 @@ export class Auth {
       this.vault.read(provider);
       if (!await this.native.confirm(provider)) return this.status(provider);
       request.signal.throwIfAborted();
+      this.vault.assertAvailable();
       const key = (await this.native.readText()).trim();
       request.signal.throwIfAborted();
       const pattern = provider === 'openai' ? /^sk-[\w-]{12,500}$/ : /^(github_pat_|ghp_)[\w-]{12,500}$/;

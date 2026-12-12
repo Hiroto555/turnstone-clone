@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { inspect } from 'node:util';
 import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
 import { abortable } from './stream.js';
 
@@ -43,19 +44,32 @@ function valid(tokens: OAuthTokens, now: number) {
     Number.isSafeInteger(tokens.expiresAt) && tokens.expiresAt > now;
 }
 
-type Access = { accessToken: string; generation: string };
+class Access {
+  constructor(readonly generation: string, readonly accessToken: string) {}
+
+  toJSON() {
+    return { generation: this.generation };
+  }
+
+  [inspect.custom]() {
+    return this.toJSON();
+  }
+}
 
 // One instance at the credential owner, shared by all bots. Codex owns its own grants.
 export class OAuthOwner {
+  readonly #store: SecretStore;
   private readonly pending = new Map<string, Promise<Access>>();
   private readonly writes = new Map<string, Promise<void>>();
 
-  constructor(private readonly store: SecretStore, private readonly exchange: Exchange,
-    private readonly now = Date.now, private readonly timeoutMs = 30_000) {}
+  constructor(store: SecretStore, private readonly exchange: Exchange,
+    private readonly now = Date.now, private readonly timeoutMs = 30_000) {
+    this.#store = store;
+  }
 
   private async secure<T>(operation: () => Promise<T>): Promise<T> {
     try {
-      if (await this.store.protection() === 'os') return await operation();
+      if (await this.#store.protection() === 'os') return await operation();
     } catch {
       // Never surface keychain errors or fall back to plaintext.
     }
@@ -63,11 +77,11 @@ export class OAuthOwner {
   }
 
   private read(id: string) {
-    return this.secure(() => this.store.read(id));
+    return this.secure(() => this.#store.read(id));
   }
 
   private async replace(id: string, generation: string | null, next: StoredGrant | null) {
-    if (!await this.secure(() => this.store.compareAndSwap(id, generation, next))) {
+    if (!await this.secure(() => this.#store.compareAndSwap(id, generation, next))) {
       throw new RefreshError('unavailable');
     }
   }
@@ -120,7 +134,7 @@ export class OAuthOwner {
     const now = this.now();
     if (current.retryAt && current.retryAt > now) throw new RefreshError('retry_later', current.retryAt - now);
     if (!current.retryAt && current.generation !== rejected && valid(current.tokens, now)) {
-      return { generation: current.generation, accessToken: current.tokens.accessToken };
+      return new Access(current.generation, current.tokens.accessToken);
     }
 
     // Persist the fence BEFORE dispatch. A crash, timeout or failed save leaves
@@ -150,6 +164,6 @@ export class OAuthOwner {
     }
     if (result.status !== 'ok' || !valid(result.tokens, this.now())) throw new RefreshError('uncertain');
     await this.update(id, () => this.replace(id, fence, { generation, state: 'ready', tokens: result.tokens }));
-    return { generation, accessToken: result.tokens.accessToken };
+    return new Access(generation, result.tokens.accessToken);
   }
 }
