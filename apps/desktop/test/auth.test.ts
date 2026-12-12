@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SafeStorage } from 'electron';
@@ -90,6 +91,55 @@ it('requires native consent and returns only status, persists ciphertext, respec
   expect(readFileSync(file)).toEqual(ciphertext);
   expect(await auth.status('openai')).toMatchObject({ status: 'unavailable' });
   expect(await auth.signOut('openai')).toMatchObject({ status: 'signed_out' });
+  expect(readdirSync(directory)).toEqual([]);
+});
+
+it('preserves the same ciphertext through lock, failed updates and unlock without restarting', async () => {
+  const { auth, native, storage, vault, key } = fixture();
+  const digest = () => createHash('sha256').update(readFileSync(join(directory, 'openai.bin'))).digest('hex');
+  const ready = { provider: 'openai', status: 'ready' };
+  expect(await auth.signIn('openai')).toEqual(ready);
+  const original = digest();
+  const decrypt = vi.mocked(storage.decryptString);
+  const unlocked = decrypt.getMockImplementation()!;
+  native.readText.mockResolvedValue('sk-' + 'replacement'.repeat(2));
+  native.confirm.mockImplementationOnce(async () => {
+    decrypt.mockImplementation(() => { throw new Error('locked'); });
+    return true;
+  });
+  await expect(auth.signIn('openai')).rejects.toThrow();
+  expect(await auth.status('openai')).toEqual({ provider: 'openai', status: 'unavailable' });
+  await expect(auth.signIn('openai')).rejects.toThrow();
+  decrypt.mockReturnValue('');
+  expect(await auth.status('openai')).toMatchObject({ status: 'unavailable' });
+  await expect(auth.signIn('openai')).rejects.toThrow();
+  expect(storage.encryptString).toHaveBeenCalledOnce();
+  expect(digest()).toBe(original);
+  decrypt.mockImplementation(unlocked);
+  expect(await auth.status('openai')).toEqual(ready);
+  expect(vault.read('openai')).toBe(key);
+  expect(digest()).toBe(original);
+  vi.mocked(storage.isEncryptionAvailable).mockReturnValue(false);
+  expect(await auth.status('openai')).toMatchObject({ status: 'unavailable' });
+  expect(digest()).toBe(original);
+  expect(await auth.signOut('openai')).toMatchObject({ status: 'signed_out' });
+  vi.mocked(storage.isEncryptionAvailable).mockReturnValue(true);
+  expect(await auth.status('openai')).toMatchObject({ status: 'signed_out' });
+  expect(vault.read('openai')).toBeNull();
+  expect(readdirSync(directory)).toEqual([]);
+});
+
+it('never reports ready after deletion races the final clipboard read', async () => {
+  const { auth, native, key } = fixture();
+  let finish!: (value: string) => void;
+  native.readText.mockResolvedValueOnce(key).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const importing = auth.signIn('openai');
+  await vi.waitFor(() => expect(native.readText).toHaveBeenCalledTimes(2));
+  expect(await auth.status('openai')).toMatchObject({ status: 'ready' });
+  await auth.signOut('openai');
+  finish(key);
+  await expect(importing).rejects.toThrow();
+  expect(await auth.status('openai')).toMatchObject({ status: 'signed_out' });
   expect(readdirSync(directory)).toEqual([]);
 });
 

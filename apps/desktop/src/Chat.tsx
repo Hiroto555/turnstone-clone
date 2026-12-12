@@ -22,9 +22,15 @@ export function Tree({ thread, bots, cancel }: {
       </div>
       <p className="line" title={run.prompt}>{step?.stepKey ?? run.prompt}</p>
       <small title={run.id}>実行 {run.id.slice(0, 8)}</small>
-      <Badge status={run.status}/>
-      {run.errorCode && <small>{run.errorCode === 'auth_required' ?
-        '接続設定から再認証してください' : run.errorCode}</small>}
+      {run.status === 'failed' && run.errorCode === 'poison_pill_quarantined' ? <>
+        <span className="badge failed">隔離済み</span>
+        <p>この実行中に Core が繰り返し異常終了したため、自動再試行を停止しました。
+          他の実行は続行できます。再試行する場合は、内容を見直して新しい依頼として送信してください。</p>
+      </> : <>
+        <Badge status={run.status}/>
+        {run.errorCode && <small>{run.errorCode === 'auth_required' ?
+          '接続設定から再認証してください' : run.errorCode}</small>}
+      </>}
       {children.has(run.id) && <ol>{children.get(run.id)!.map(render)}</ol>}
     </li>;
   };

@@ -90,14 +90,17 @@ export function useThread(api: WorkspaceBridge | undefined, id: string | undefin
       try {
         const snapshot = await bridge.getThread({ threadId });
         if (disposed) return;
+        if (snapshot.thread.id !== threadId) throw new Error('Unexpected thread');
         snapshot.runs.forEach(run => known.add(run.id));
         setThread({ ...snapshot, drafts: new Map() });
+        // A previous renderer may never have applied its last IPC notice.
+        // Only this snapshot's transactional cursor is a valid replay boundary.
         let cursor = snapshot.cursor;
-        unsubscribe = bridge.subscribe(threadId, cursor, event => {
+        unsubscribe = bridge.subscribe(snapshot.thread.id, snapshot.cursor, event => {
           if (disposed || event.id <= cursor || event.threadId !== threadId) return;
-          cursor = event.id;
           if (event.type === 'run.status' && !known.has(event.runId)) waiting.set(event.runId, event);
           setThread(current => current && updateThread(current, event));
+          cursor = event.id;
           if ('runId' in event) hydrate(event.runId);
           if ('delegation' in event) hydrate(event.delegation.childRunId);
         }, state => { if (!disposed) setConnection(state); });

@@ -1,7 +1,7 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import type { Endpoint } from './runtime.js';
+import { callCore, type Endpoint } from './runtime.js';
 import type { CoreState } from './bridge.js';
 import { serve, type Broker } from './broker.js';
 
@@ -18,6 +18,8 @@ export class Supervisor {
   private crashes: number[] = [];
   private stopping = false;
   private retire?: (() => void) | undefined;
+  private draining?: Promise<void> | undefined;
+  private checking?: AbortController | undefined;
 
   constructor(private readonly dataDir: string, private readonly broker?: Broker) {}
 
@@ -30,6 +32,31 @@ export class Supervisor {
     if (!this.endpoint) throw new Error('Offline');
     return this.endpoint;
   };
+
+  resume() {
+    const endpoint = this.endpoint;
+    if (!endpoint || this.stopping || this.checking) return false;
+    const check = new AbortController();
+    this.checking = check;
+    const probe = async (retry: boolean) => {
+      if (check.signal.aborted) return;
+      const attempt = new AbortController();
+      const timeout = setTimeout(() => attempt.abort(), 3_000);
+      try {
+        await callCore(endpoint, 'health', [{}], AbortSignal.any([check.signal, attempt.signal]));
+        if (this.checking === check) this.checking = undefined;
+      } catch {
+        if (check.signal.aborted || this.endpoint !== endpoint) return;
+        if (retry) void this.stopChild();
+        else timer = setTimeout(() => void probe(true), 500);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    let timer = setTimeout(() => void probe(false), 250);
+    check.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    return true;
+  }
 
   start() {
     if (this.status() === 'stopped' || this.child) return;
@@ -49,6 +76,8 @@ export class Supervisor {
       retired = true;
       clearTimeout(startup);
       this.endpoint = undefined;
+      this.checking?.abort();
+      this.checking = undefined;
       dispose?.();
     };
     this.retire = retire;
@@ -73,6 +102,7 @@ export class Supervisor {
       retire();
       this.retire = undefined;
       this.child = undefined;
+      this.draining = undefined;
       if (this.stopping) return;
       const now = performance.now();
       this.crashes = this.crashes.filter(time => now - time < crashWindowMs);
@@ -92,18 +122,24 @@ export class Supervisor {
     this.start();
   }
 
-  async stop() {
+  stop() {
     this.stopping = true;
-    this.retire?.();
     clearTimeout(this.retry);
     this.retry = undefined;
+    return this.stopChild();
+  }
+
+  private stopChild() {
+    if (this.draining) return this.draining;
+    this.retire?.();
     const child = this.child;
-    if (!child) return;
-    await new Promise<void>(resolve => {
+    if (!child) return Promise.resolve();
+    this.draining = new Promise<void>(resolve => {
       const force = setTimeout(() => child.kill('SIGKILL'), 5_000);
       child.once('close', () => { clearTimeout(force); resolve(); });
-      if (child.connected) child.send({ type: 'stop' });
-      else child.kill();
     });
+    if (child.connected) child.send({ type: 'stop' });
+    else child.kill();
+    return this.draining;
   }
 }

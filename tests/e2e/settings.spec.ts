@@ -38,6 +38,30 @@ async function checkBoundary(page: Page) {
   });
 }
 
+test('locked keys are not unregistered, and rechecking after unlock needs no new import', async ({
+  app, page, profile,
+}) => {
+  const native = await services(app);
+  await importKey(page, native, 'openai');
+  const path = join(profile, 'vault/openai.bin');
+  const stored = await readFile(path);
+  const openai = card(page, 'OpenAI API');
+  await native.evaluate(state => { state.locked = true; });
+  await button(page, 'チャット').click();
+  await button(page, '接続設定').click();
+  await expect(openai).toContainText('利用不可');
+  await expect(openai).toContainText('ロック中');
+  await expect(openai).not.toContainText('未登録');
+  await expect(openai.getByRole('button')).toHaveText(['再確認']);
+  await native.evaluate(state => { state.locked = false; });
+  await openai.getByRole('button', { name: '再確認' }).click();
+  await expect(openai).toContainText('キー保存済み');
+  expect(await readFile(path)).toEqual(stored);
+  await openai.getByRole('button', { name: '接続を解除' }).click();
+  await expect(openai).toContainText('キー未登録');
+  await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 test('IPC key import and Codex status expose only public metadata across reload', async ({ app, page, profile }) => {
   const native = await services(app);
   await checkBoundary(page);

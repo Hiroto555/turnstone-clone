@@ -3,6 +3,63 @@ import { join } from 'node:path';
 import { expect } from '@playwright/test';
 import { addBot, answers, button, message, newThread, send, test } from './desktop.js';
 
+test('one wake reconnect and a reload replay exactly from the durable snapshot', async ({ app, page }) => {
+  await addBot(page, 'Writer');
+  const threadId = await newThread(page);
+  await send(page, 'before wake');
+  await expect(answers(page)).toHaveText(['before wake']);
+  await expect(page.getByText('completed')).toBeVisible();
+  const snapshot = () => page.evaluate(threadId => window.turnstone!.getThread({ threadId }), threadId);
+  const before = await snapshot();
+  const observe = () => app.evaluate(() => (globalThis as typeof globalThis & {
+    observed: { pids: number[]; subscriptions: { thread: string; cursor: string }[] };
+  }).observed);
+  const initial = await observe();
+  await app.evaluate(({ powerMonitor }) => {
+    for (let i = 0; i < 10; i++) powerMonitor.emit('resume');
+  });
+  await expect.poll(async () => (await observe()).subscriptions).toEqual([
+    ...initial.subscriptions, { thread: threadId, cursor: String(before.cursor) },
+  ]);
+  await expect(page.getByRole('navigation').getByRole('status')).toHaveText('接続済み');
+  await send(page, 'after wake');
+  await expect(answers(page)).toHaveText(['before wake', 'after wake']);
+  const saved = await snapshot();
+  expect(saved.cursor).toBeGreaterThan(before.cursor);
+
+  // Hold the actual GET response while another run commits, before IPC subscribes.
+  const gate = await app.evaluateHandle(() => {
+    const local = globalThis.fetch;
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const gate = { release, held: false };
+    globalThis.fetch = async (input, options) => {
+      const response = await local(input, options);
+      if (new URL(String(input)).pathname === '/v1/thread' && !gate.held) {
+        globalThis.fetch = local;
+        gate.held = true;
+        await wait;
+      }
+      return response;
+    };
+    return gate;
+  });
+  await page.reload();
+  await expect.poll(() => gate.evaluate(gate => gate.held)).toBe(true);
+  await page.evaluate(threadId => window.turnstone!.startRun({
+    threadId, prompt: 'in the gap',
+  }, crypto.randomUUID()), threadId);
+  await expect.poll(async () => (await snapshot()).runs.at(-1)?.status).toBe('succeeded');
+  await gate.evaluate(gate => gate.release());
+  await expect(answers(page)).toHaveText(['before wake', 'after wake', 'in the gap']);
+  await expect(page.getByText('completed')).toHaveCount(3);
+  expect((await snapshot()).runs).toHaveLength(3);
+  expect(await observe()).toEqual({
+    pids: initial.pids, subscriptions: [...initial.subscriptions,
+      { thread: threadId, cursor: String(before.cursor) }, { thread: threadId, cursor: String(saved.cursor) }],
+  });
+});
+
 test('drafts follow their own thread across thread, bot and page switches', async ({ page }) => {
   await addBot(page, 'Writer');
   const first = await newThread(page);

@@ -64,6 +64,20 @@ it('keeps a waiting parent distinct from its child until resolution, including f
   expect(tree()).toMatch(/failed.*再認証/);
 });
 
+it('explains quarantine and manual resubmission only for the affected run, including after reload', () => {
+  const state = updateThread({ ...thread, runs: [run, { ...run, id: 'other', botId: 'b' }] }, {
+    type: 'run.status', threadId: 't', id: 6, runId: 'r', createdAt: 5,
+    status: 'failed', errorCode: 'poison_pill_quarantined',
+  });
+  const markup = render(<Tree thread={state} bots={bots} cancel={vi.fn()}/>);
+  expect(markup).toMatch(/Child.*停止.*running.*Parent.*badge failed">隔離済み/);
+  expect(markup).toMatch(/繰り返し異常終了.*自動再試行を停止.*他の実行は続行できます.*新しい依頼/);
+  expect(markup).not.toContain('poison_pill_quarantined');
+  expect(markup.match(/<button/g)).toHaveLength(1);
+  const reloaded = { ...thread, runs: state.runs, cursor: state.cursor };
+  expect(render(<Tree thread={reloaded} bots={bots} cancel={vi.fn()}/>)).toBe(markup);
+});
+
 it('shows a bounded approval before side effects; PR markup is inert and body is not displayed', () => {
   const accept = vi.fn();
   const dialog = render(<Approval title="PR" detail="review this" accept={accept} close={vi.fn()}/>);

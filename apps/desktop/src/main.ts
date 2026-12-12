@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, safeStorage, session, shell } from 'electron';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Auth, Vault } from './auth.js';
@@ -65,16 +65,23 @@ function startup() {
       return result.response === 1 && !signal.aborted;
     },
   });
+  const resumes = new EventTarget();
   const stopStreams = register(ipcMain, () => window?.webContents, pathToFileURL(page).href, {
+    resumes,
     version: app.getVersion(), coreState: () => core.status(), endpoint: core.current, retryCore: () => core.retryNow(),
     status: id => auth.status(id), signIn: id => auth.signIn(id), signOut: id => auth.signOut(id),
     listPullRequests: repo => auth.listPullRequests(repo),
   });
   const disconnect = () => { stopStreams(); auth.cancelPending(); };
   let stopping = false;
+  const resume = () => {
+    if (core.resume()) resumes.dispatchEvent(new Event('resume'));
+  };
+  powerMonitor.on('resume', resume);
   function shutdown(failed: boolean) {
     if (stopping) return;
     stopping = true;
+    powerMonitor.off('resume', resume);
     stopStreams();
     // stop() aborts the private broker synchronously before Codex begins draining.
     void Promise.allSettled([core.stop(), auth.dispose()]).then(results => {
