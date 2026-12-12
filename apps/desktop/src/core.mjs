@@ -2,10 +2,12 @@ import process from 'node:process';
 import { EventEmitter, on } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderEventSchema, PullRequestSchema } from '@turnstone/shared';
-import { startRuntime } from '../../../packages/core-runtime/dist/index.js';
+import { RuntimeStore, startRuntime } from '../../../packages/core-runtime/dist/index.js';
 import { createBrainStore } from '../../../packages/brain/dist/index.js';
 import { ProviderError, PullRequestScheduler } from '../../../packages/providers/dist/index.js';
+import { demoBots, demoPrompt } from './parallelDemo.js';
 
 const replies = new EventEmitter();
 async function* request(operation, signal) {
@@ -78,6 +80,42 @@ const reader = {
   },
 };
 
+const reviews = [
+  { stepKey: 'usability', prompt: '使いやすさをレビュー', result: '操作性：送信前に依頼内容を確認できます。' },
+  { stepKey: 'recovery', prompt: '障害復旧をレビュー', result: '復旧性：再接続後も会話の続きを表示できます。' },
+];
+
+let store;
+function delegate(run) {
+  if (run.prompt !== demoPrompt || store.bot(run.botId).provider !== 'mock') return;
+  const bots = demoBots(run.botId, store.listBots());
+  if (bots.length !== reviews.length) return;
+  return reviews.map(({ stepKey, prompt }, i) => ({ stepKey, prompt, childBotId: bots[i].id }));
+}
+
+const mock = {
+  id: 'mock',
+  async *stream(input, signal) {
+    const run = store.getRun(input.runId);
+    let text = input.messages.at(-1).content;
+    if (run.parentRunId && store.getRun(run.parentRunId).prompt === demoPrompt) {
+      const review = reviews.find(item => item.prompt === run.prompt);
+      if (review) {
+        // Stagger local responses so the partial join is visible and cancellable.
+        await delay(review.stepKey === 'usability' ? 5000 : 3000, undefined, { signal });
+        text = review.result;
+      }
+    } else if (run.prompt === demoPrompt) {
+      const children = store.summaryChildren(run.id);
+      text = children.length
+        ? ['レビュー結果', ...children.map(({ child }) => child.result)].join('\n')
+        : '委任先の Mock Bot を 2 体作成してください。';
+    }
+    yield { type: 'delta', text };
+    yield { type: 'done', text };
+  },
+};
+
 let runtime;
 let stopping = false;
 async function stop() {
@@ -109,7 +147,12 @@ process.on('message', async message => {
     if (!isAbsolute(dataDir) || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw new Error();
     runtime = startRuntime({
       dataDir, token, brain: createBrainStore(dataDir), approve,
-      providers: [model('openai'), model('chatgpt')],
+      openStore(path, leaseMs) {
+        store = new RuntimeStore(path, leaseMs);
+        return store;
+      },
+      delegate,
+      providers: [mock, model('openai'), model('chatgpt')],
       scheduler: store => new PullRequestScheduler(reader, store),
     });
     const { port } = await runtime;

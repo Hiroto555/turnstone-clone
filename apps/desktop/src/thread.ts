@@ -41,9 +41,13 @@ export function updateThread(state: Conversation, event: RuntimeEvent): Conversa
       }
       break;
     case 'delegation.created':
-    case 'delegation.resolved':
-      next.delegations = [...state.delegations.filter(d => d.childRunId !== event.delegation.childRunId),
-        event.delegation];
+    case 'delegation.resolved': {
+      const index = state.delegations.findIndex(d => d.childRunId === event.delegation.childRunId);
+      next.delegations = [...state.delegations];
+      if (index < 0) next.delegations.push(event.delegation);
+      else next.delegations[index] = { ...state.delegations[index], ...event.delegation };
+      break;
+    }
   }
   return next;
 }

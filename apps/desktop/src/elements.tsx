@@ -29,7 +29,8 @@ export function Avatar({ bot }: { bot: Bot }) {
 }
 
 export function Badge({ status }: { status: RunStatus }) {
-  return <span className={'badge ' + status}>{status === 'succeeded' ? 'completed' : status}</span>;
+  const label = status === 'succeeded' ? 'completed' : status === 'cancelled' ? 'canceled' : status;
+  return <span className={'badge ' + status}>{label}</span>;
 }
 
 export const time = (value: number) => new Date(value).toLocaleString('ja-JP', {

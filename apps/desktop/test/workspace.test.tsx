@@ -64,6 +64,34 @@ it('keeps a waiting parent distinct from its child until resolution, including f
   expect(tree()).toMatch(/failed.*再認証/);
 });
 
+it('groups siblings by parent and generation in ordinal order despite hydration and resolution order', () => {
+  const edges = [
+    { parentRunId: 'r', childRunId: 'later', generation: 2, ordinal: 0, stepKey: 'survey' },
+    { parentRunId: 'r', childRunId: 'second', generation: 1, ordinal: 1, stepKey: 'check' },
+    { parentRunId: 'r', childRunId: 'first', generation: 1, ordinal: 0, stepKey: 'survey' },
+    { parentRunId: 'another', childRunId: 'other', generation: 1, ordinal: 0, stepKey: 'check' },
+  ].map(edge => ({ ...edge, createdAt: 4, resolvedAt: null }));
+  const state = updateThread({
+    ...thread, delegations: edges, runs: [run, { ...run, id: 'another' },
+      ...edges.map(({ childRunId, parentRunId }) => ({
+        ...run, id: childRunId, parentRunId, botId: child.id,
+        status: childRunId === 'first' ? 'succeeded' as const : 'cancelled' as const,
+      }))],
+  }, {
+    type: 'delegation.resolved', runId: 'r', threadId: 't', id: 10, createdAt: 9,
+    delegation: { parentRunId: 'r', childRunId: 'first', stepKey: 'survey', createdAt: 4, resolvedAt: 9 },
+  });
+  const markup = render(<Tree thread={state} bots={bots} cancel={vi.fn()}/>);
+  expect(markup).toMatch(/実行 another.*第 1 世代.*0 \/ 1 完了.*実行 other.*実行 r/);
+  expect(markup).toMatch(/実行 r.*第 1 世代.*1 \/ 2 完了.*実行 first.*completed.*実行 second.*canceled.*第 2 世代.*実行 later/);
+});
+
+it('does not stream a child reply into chat even while run metadata is loading', () => {
+  const state = updateThread(thread, { ...delta, runId: 'unknown', text: 'child output' });
+  const chat = render(<Chat api={api} thread={state} bot={parent} bots={bots} draft="" setDraft={vi.fn()}/>);
+  expect(chat).not.toContain('child output');
+});
+
 it('explains quarantine and manual resubmission only for the affected run, including after reload', () => {
   const state = updateThread({ ...thread, runs: [run, { ...run, id: 'other', botId: 'b' }] }, {
     type: 'run.status', threadId: 't', id: 6, runId: 'r', createdAt: 5,
