@@ -1,4 +1,4 @@
-import { http, type AuthStatus } from '@turnstone/shared';
+import { http, MAX_RETRY_AFTER_MS, type AuthStatus } from '@turnstone/shared';
 import type { IpcMain, WebContents } from 'electron';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -100,6 +100,26 @@ it('rejects extra auth fields, strips PR bodies, and never returns raw exception
   listPullRequests.mockResolvedValue([{ number: 3, repository: 'owner/repo', title: 'Bearer private',
     body: 'do not send', author: 'bot', createdAt: 1, updatedAt: 2 }]);
   expect(JSON.stringify(await call('listPullRequests', 'owner/repo'))).not.toMatch(/private|do not send/);
+});
+
+it('returns only the preview failure category and a bounded delay, never provider error details', async () => {
+  const { call, listPullRequests } = fixture();
+  const preview = (code: string, retryAfterMs: unknown) => {
+    listPullRequests.mockRejectedValueOnce(Object.assign(new Error('private'), {
+      code, retryAfterMs, blockedUntil: 1234, connection: 'private', headers: { token: 'private' },
+    }));
+    return call('listPullRequests', 'owner/repo');
+  };
+  await expect(preview('auth_required', 123)).resolves.toStrictEqual({ code: 'auth_required' });
+  for (const retryAfterMs of [1, 12_000, MAX_RETRY_AFTER_MS]) {
+    await expect(preview('rate_limit', retryAfterMs)).resolves.toStrictEqual({ code: 'rate_limit', retryAfterMs });
+  }
+  for (const delay of [undefined, 'private', -1, 0, 1.5, NaN, Infinity, MAX_RETRY_AFTER_MS + 1]) {
+    await expect(preview('rate_limit', delay)).resolves.toStrictEqual({ code: 'rate_limit', retryAfterMs: null });
+  }
+  await expect(preview('private', 123)).rejects.toThrow(/^Operation unavailable$/);
+  listPullRequests.mockRejectedValueOnce(new Error('auth_required rate_limit private'));
+  await expect(call('listPullRequests', 'owner/repo')).rejects.toThrow(/^Operation unavailable$/);
 });
 
 it('masks nested credentials, OAuth codes, repeated references, and tokens split between SSE frames', () => {

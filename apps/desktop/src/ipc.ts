@@ -1,11 +1,11 @@
 import {
-  AuthStatusSchema, IdSchema, TimestampSchema, http, RepositorySchema, PullRequestSchema,
+  AuthStatusSchema, IdSchema, MAX_RETRY_AFTER_MS, TimestampSchema, http, RepositorySchema, PullRequestSchema,
   type AuthController, type Operation, type PullRequest,
 } from '@turnstone/shared';
 import type { IpcMain, WebContents } from 'electron';
 import { callCore, follow, RuntimeError, type Endpoint } from './runtime.js';
 import { publicData } from './privacy.js';
-import type { CoreState } from './bridge.js';
+import type { CoreState, PullPreview } from './bridge.js';
 
 export interface Services extends AuthController {
   resumes?: EventTarget;
@@ -59,10 +59,22 @@ export function register(
       return result;
     });
   }
-  handle('listPullRequests', async args => {
+  handle('listPullRequests', async (args): Promise<PullPreview> => {
     if (args.length !== 1) throw new Error();
     const repository = RepositorySchema.max(256).parse(args[0]);
-    const pulls = PullRequestSchema.array().parse(await services.listPullRequests(repository));
+    let result;
+    try {
+      result = await services.listPullRequests(repository);
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error)) throw error;
+      if (error.code === 'auth_required') return { code: 'auth_required' };
+      if (error.code !== 'rate_limit') throw error;
+      const delay = TimestampSchema.min(1).max(MAX_RETRY_AFTER_MS).safeParse(
+        'retryAfterMs' in error ? error.retryAfterMs : undefined,
+      );
+      return { code: 'rate_limit', retryAfterMs: delay.success ? delay.data : null };
+    }
+    const pulls = PullRequestSchema.array().parse(result);
     return publicData(pulls.map(pr => ({ ...pr, body: '' })));
   });
   handle('subscribe', ([id, thread, after, ...extra], sender) => {
