@@ -1,8 +1,96 @@
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { Provider, ProviderRequest } from '@turnstone/shared';
-import { ApprovalGate, type ApprovalRequest } from '../src/index.js';
-import { database, seed, serve } from './fixtures.js';
+import { ApprovalGate, RuntimeStore, Worker, type ApprovalRequest } from '../src/index.js';
+import { database, profile, seed, serve } from './fixtures.js';
+
+it('keeps a valid attempt through a busy heartbeat but stops after lease expiry', async () => {
+  class FastBusyStore extends RuntimeStore {
+    override heartbeat(lease: Parameters<RuntimeStore['heartbeat']>[0]) {
+      this.db.exec('PRAGMA busy_timeout=1');
+      return super.heartbeat(lease);
+    }
+  }
+  const dir = profile();
+  const store = new FastBusyStore(join(dir, 'runtime.sqlite'));
+  const other = database(dir);
+  const run = store.startRun('key', seed(store).input);
+  let signal: AbortSignal | undefined;
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const worker = new Worker(store, { sweepMs: 60_000, providers: [{
+    id: 'mock', async *stream(_, abort) {
+      signal = abort;
+      await new Promise(resolve => abort.addEventListener('abort', resolve, { once: true }));
+      yield { type: 'done', text: 'late' };
+    },
+  }] });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(signal?.aborted).toBe(false);
+    other.exec('BEGIN IMMEDIATE');
+    vi.advanceTimersByTime(10_000);
+    other.exec('ROLLBACK');
+    expect(signal?.aborted).toBe(false);
+    vi.advanceTimersByTime(10_000);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'running', attempt: 1 });
+    other.exec('UPDATE leases SET heartbeat_at=0, expires_at=1; BEGIN IMMEDIATE');
+    vi.advanceTimersByTime(10_000);
+    other.exec('ROLLBACK');
+    expect(signal?.aborted).toBe(true);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+    await worker.close();
+    vi.useRealTimers();
+    store.close();
+  }
+});
+
+it.each(['immediate', 'microtask'])('returns a just-claimed lease on %s shutdown before dispatch', async mode => {
+  const stream = vi.fn<Provider['stream']>();
+  const { store, dataDir, close } = await serve({ providers: [{ id: 'mock', stream }] });
+  const db = database(dataDir);
+  const stopped = new Promise<void>((resolve, reject) => {
+    store.onCommit(events => {
+      if (!events.some(e => e.type === 'run.status' && e.status === 'running')) return;
+      const stop = () => void close().then(resolve, reject);
+      if (mode === 'immediate') stop();
+      else queueMicrotask(stop);
+    });
+  });
+  store.startRun('key', seed(store).input);
+  await stopped;
+  expect(stream).not.toHaveBeenCalled();
+  expect(db.prepare('SELECT status FROM runs').get()).toEqual({ status: 'queued' });
+  expect(db.prepare('SELECT * FROM leases').all()).toEqual([]);
+});
+
+it('lets an aborted scheduler finish cleanup before closing storage', async () => {
+  let started = false;
+  let finished = false;
+  const { close } = await serve({ scheduler: () => ({
+    async tick(_, signal) {
+      started = true;
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      await delay(15);
+      finished = true;
+    },
+  }) });
+  await expect.poll(() => started).toBe(true);
+  await close();
+  expect(finished).toBe(true);
+});
+
+it('bounds extreme retry delays before persisting a new lease opportunity', async () => {
+  const { store } = await serve({ providers: [{ id: 'mock', async *stream() {
+    yield { type: 'error', code: 'rate_limit', retryAfterMs: Number.MAX_SAFE_INTEGER };
+  } }] });
+  const run = store.startRun('key', seed(store).input);
+  await expect.poll(() => store.getRun(run.id).attempt).toBe(1);
+  const retry = store.getRun(run.id);
+  expect(retry.status).toBe('queued');
+  expect(retry.availableAt - retry.updatedAt).toBe(86_400_000);
+});
 
 it('tracks silent requests independently and discards late output while another request streams', async () => {
   const signals = new Map<string, AbortSignal>();

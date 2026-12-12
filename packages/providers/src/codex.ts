@@ -36,6 +36,8 @@ function failure(turn: Record<string, unknown>): never {
 
 export class CodexProvider extends StreamingProvider {
   readonly id = 'chatgpt';
+  private readonly owners = new Set<CodexRpc>();
+  private readonly stopping = new AbortController();
   private expired = false;
   constructor(private readonly options: CodexOptions) {
     super(options.timeoutMs);
@@ -45,13 +47,18 @@ export class CodexProvider extends StreamingProvider {
   signOut() { return this.auth('logout'); }
   signIn(signal?: AbortSignal) { return this.auth('login', signal); }
 
+  async drain() {
+    this.stopping.abort();
+    await Promise.all(Array.from(this.owners, rpc => rpc.close()));
+  }
+
   private async auth(action: 'login' | 'logout' | 'status', signal?: AbortSignal): Promise<AuthStatus> {
     const timeout = AbortSignal.timeout(action === 'login' ? this.options.loginTimeoutMs ?? 300_000 : 30_000);
-    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const combined = AbortSignal.any([timeout, this.stopping.signal, ...(signal ? [signal] : [])]);
     const provider = this.id;
     let rpc;
     try {
-      rpc = await CodexRpc.connect(this.options, combined);
+      rpc = await CodexRpc.connect(this.options, combined, this.owners);
       if (action === 'logout') {
         await rpc.call('account/logout', {});
         this.expired = false;
@@ -72,7 +79,7 @@ export class CodexProvider extends StreamingProvider {
   }
 
   protected async *generate({ model, messages }: ProviderRequest, signal: AbortSignal) {
-    const rpc = await CodexRpc.connect(this.options, signal);
+    const rpc = await CodexRpc.connect(this.options, AbortSignal.any([signal, this.stopping.signal]), this.owners);
     try {
       if (!await signedIn(rpc)) throw new ProviderError('auth_required');
       // Never resume a remote transcript. A new ephemeral thread receives only

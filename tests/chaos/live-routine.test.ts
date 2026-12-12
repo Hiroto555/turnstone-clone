@@ -172,7 +172,9 @@ test('nuphos #5419: Core resumes from a bounded committed tail without truncatin
   const next = store.startRun('next', { threadId, prompt: 'next' });
   const messages = store.getThread(threadId).messages;
   expect(messages).toHaveLength(215);
-  expect(store.history(next)).toEqual(messages.slice(-HISTORY_LIMIT - 1, -1));
+  expect(store.history(next, [])).toEqual(messages.slice(-HISTORY_LIMIT - 1, -1));
+  // The default budget reserves a system message and the fresh request.
+  expect(store.history(next)).toEqual(messages.slice(-HISTORY_LIMIT + 1, -1));
   const reply = vi.fn<(input: ProviderRequest) => string>(() => 'reply');
   const worker = new Worker(store, { providers: [new MockProvider(reply)] });
   onTestFinished(() => worker.close());

@@ -4,7 +4,7 @@ import {
   type BrainResult, type BrainScope, type BrainSnapshot, type BrainStore,
 } from '@turnstone/shared';
 import { checkScope, digest, parseDocumentFile, serialize } from './document.js';
-import { atomicWrite, profileRoot, readText, scopeFile, serialized, type PublicationPhase, type ScopeFile } from './files.js';
+import { atomicWrite, cleanupInterruptedWrites, profileRoot, readText, scopeFile, serialized, type PublicationPhase, type ScopeFile } from './files.js';
 import { confirm, load, readJournal, saveJournal } from './journal.js';
 import { merge, type Commit } from './merge.js';
 import { Watcher } from './watcher.js';
@@ -20,6 +20,7 @@ export class FileBrainStore implements BrainStore {
   readonly #root: string;
   readonly #botId: string | undefined;
   readonly #watchers = new Map<string, Watcher>();
+  readonly #recovered = new Set<string>();
   readonly #onError: (error: unknown) => void;
   readonly #onPublication: BrainOptions['onPublication'];
 
@@ -35,6 +36,10 @@ export class FileBrainStore implements BrainStore {
   }
 
   async #load(file: ScopeFile, base?: BrainSnapshot) {
+    if (!this.#recovered.has(file.path)) {
+      await cleanupInterruptedWrites(file);
+      this.#recovered.add(file.path);
+    }
     const loaded = await load(file, base);
     this.#watchers.get(file.path)?.observe(loaded.snapshot, loaded.external);
     return loaded;

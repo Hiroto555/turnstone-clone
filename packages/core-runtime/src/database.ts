@@ -47,6 +47,8 @@ export class Ledger {
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
       if (this.get('PRAGMA journal_mode=WAL')?.journal_mode !== 'wal') throw new Error('wal_required');
       this.db.exec('PRAGMA synchronous=FULL');
+      // SQLite appends rowid to the index, allowing a backwards bounded resume on existing v1 profiles.
+      this.db.exec("CREATE INDEX IF NOT EXISTS recent_replies ON messages(thread_id) WHERE role='assistant'");
     } catch (error) {
       this.close();
       throw error;

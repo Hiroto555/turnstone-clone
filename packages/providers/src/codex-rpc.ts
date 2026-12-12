@@ -80,13 +80,19 @@ export class CodexRpc {
     signal.addEventListener('abort', this.interrupt, { once: true });
   }
 
-  static async connect(options: CodexOptions, signal: AbortSignal) {
+  static async connect(options: CodexOptions, signal: AbortSignal, owners: Set<CodexRpc>) {
     if (!isAbsolute(options.codexHome)) throw new ProviderError('unavailable');
     const home = await realpath(options.codexHome);
     const unlock = await lock(home, signal);
     let rpc;
     try {
-      rpc = new CodexRpc(launch(home, options.executable ?? 'codex'), signal, unlock);
+      signal.throwIfAborted();
+      const owner = new CodexRpc(launch(home, options.executable ?? 'codex'), signal, () => {
+        owners.delete(owner);
+        unlock();
+      });
+      owners.add(owner);
+      rpc = owner;
       await rpc.call('initialize', { clientInfo: { name: 'turnstone', title: 'Turnstone', version: '1.0.0' } });
       rpc.send({ method: 'initialized', params: {} });
       return rpc;

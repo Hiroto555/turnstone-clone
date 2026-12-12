@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import {
-  ProviderEventSchema, ProviderRequestSchema, type Lease, type Provider, type ProviderEvent,
+  MAX_RETRY_AFTER_MS, ProviderEventSchema, ProviderRequestSchema, type Lease, type Provider, type ProviderEvent,
   type ProviderRequest, type RoutineScheduler, type Run, type RuntimeEvent,
 } from '@turnstone/shared';
 import { ApprovalGate, type Approver } from './approval.js';
@@ -69,11 +69,22 @@ class DeltaBuffer {
   }
 }
 
+// An unresponsive extension must not prevent shutdown indefinitely.
+export async function waitForCleanup(work: Promise<unknown>, onTimeout: () => void) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); });
+    await Promise.race([work, timeout.then(onTimeout)]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class Worker {
   private readonly owner = randomUUID();
   private readonly active = new Set<Active>();
   private readonly scheduler: RoutineScheduler | undefined;
-  private scheduling = false;
+  private scheduling: Promise<void> | undefined;
   private rescan = false;
   private readonly stopping = new AbortController();
   private readonly unsubscribe: () => void;
@@ -116,9 +127,13 @@ export class Worker {
     try {
       this.store.reconcile();
       if (periodic && this.options.onDiagnostic && this.store.hasOrphans()) this.options.onDiagnostic('orphan');
-      while (this.active.size < (this.options.concurrency ?? 4)) {
+      while (!this.stopping.signal.aborted && this.active.size < (this.options.concurrency ?? 4)) {
         const lease = this.store.claim(this.owner);
         if (!lease) break;
+        if (this.stopping.signal.aborted) {
+          this.store.retry(lease);
+          return;
+        }
         const abort = new AbortController();
         const task: Active = { lease, abort, finished: Promise.resolve() };
         this.active.add(task);
@@ -132,11 +147,12 @@ export class Worker {
       const scheduler = this.scheduler;
       if (scheduler && this.scheduling) this.rescan = true;
       else if (scheduler) {
-        this.scheduling = true;
-        void Promise.resolve().then(() => scheduler.tick(Date.now(), this.stopping.signal))
-          .catch(() => this.options.onDiagnostic?.('scheduler'))
+        const { signal } = this.stopping;
+        this.scheduling = Promise.resolve()
+          .then(() => { if (!signal.aborted) return scheduler.tick(Date.now(), signal); })
+          .catch(() => { if (!signal.aborted) this.options.onDiagnostic?.('scheduler'); })
           .finally(() => {
-            this.scheduling = false;
+            this.scheduling = undefined;
             if (this.rescan) this.wake();
             this.rescan = false;
           });
@@ -146,12 +162,25 @@ export class Worker {
     }
   }
 
+  private renew(lease: Lease) {
+    try {
+      this.store.heartbeat(lease);
+    } catch (error) {
+      // SQLITE_BUSY does not imply ownership changed. Never assume the extension succeeded.
+      if (!(error instanceof Error && 'errcode' in error && error.errcode === 5)) throw error;
+      this.store.check(lease);
+    }
+  }
+
   private async supervise(lease: Lease, abort: AbortController) {
     const { signal } = abort;
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      if (signal.reason === 'shutdown') this.store.retry(lease);
+      return;
+    }
     const heartbeat = setInterval(() => {
       try {
-        this.store.heartbeat(lease);
+        this.renew(lease);
       } catch {
         abort.abort('lease_lost');
       }
@@ -172,7 +201,7 @@ export class Worker {
         this.store.complete(lease, terminal.text);
       } else if (['rate_limit', 'unavailable', 'timeout'].includes(terminal.code) && lease.attempt < 3) {
         const backoff = (0.5 + Math.random()) * 500 * 2 ** (lease.attempt - 1);
-        this.store.retry(lease, Math.max(Math.ceil(backoff), terminal.retryAfterMs ?? 0));
+        this.store.retry(lease, Math.max(Math.ceil(backoff), Math.min(MAX_RETRY_AFTER_MS, terminal.retryAfterMs ?? 0)));
       } else {
         this.store.fail(lease, terminal.code);
       }
@@ -213,7 +242,7 @@ export class Worker {
         });
       }
     }
-    for (const { role, content } of this.store.history(run)) messages.push({ role, content });
+    const historyIndex = messages.length;
     const request = { role: 'user' as const, content: run.prompt };
     messages.push(request);
     for (const { child } of children) {
@@ -222,6 +251,8 @@ export class Worker {
       if (routine) request.content += '\n' + context;
       else messages.push({ role: 'user', content: context });
     }
+    const history = this.store.history(run, messages.map(m => m.content));
+    messages.splice(historyIndex, 0, ...history.map(({ role, content }) => ({ role, content })));
     const input = ProviderRequestSchema.parse({ runId: run.id, model: bot.model, messages });
     if (this.options.approve) {
       const gate = new ApprovalGate(run.id, run.attempt, 'provider:' + provider.id, input, !!routine);
@@ -266,6 +297,9 @@ export class Worker {
     clearInterval(this.timer);
     for (const task of this.active) task.abort.abort('shutdown');
     await Promise.all(Array.from(this.active, task => task.finished));
-    await Promise.all(this.options.providers?.map(p => p.drain?.()) ?? []);
+    await Promise.all([
+      ...(this.options.providers?.map(p => p.drain?.()) ?? []),
+      this.scheduling && waitForCleanup(this.scheduling, () => this.options.onDiagnostic?.('scheduler')),
+    ]);
   }
 }

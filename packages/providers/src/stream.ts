@@ -1,5 +1,5 @@
 import {
-  HISTORY_LIMIT, ProviderRequestSchema, type Provider, type ProviderEvent, type ProviderRequest,
+  HISTORY_BYTES, HISTORY_LIMIT, ProviderRequestSchema, type Provider, type ProviderEvent, type ProviderRequest,
 } from '@turnstone/shared';
 
 type Message = ProviderRequest['messages'][number];
@@ -21,15 +21,14 @@ export function object(value: unknown): Record<string, unknown> {
 }
 
 export { HISTORY_LIMIT };
-const maxBytes = 256 * 1024;
 
 export function portableRequest({ runId, model, messages }: ProviderRequest): ProviderRequest {
   const selected: Message[] = [];
   let bytes = 0;
   function include({ role, content }: Message): boolean {
-    if (typeof content !== 'string' || content.length > maxBytes - bytes) return false;
+    if (typeof content !== 'string' || content.length > HISTORY_BYTES - bytes) return false;
     bytes += Buffer.byteLength(content);
-    if (bytes > maxBytes) return false;
+    if (bytes > HISTORY_BYTES) return false;
     selected.push({ role, content });
     return true;
   }
