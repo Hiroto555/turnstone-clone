@@ -23,6 +23,7 @@ export async function services(app: ElectronApplication) {
         respond(allow);
       },
       github: [] as string[],
+      previewFailure: undefined as 403 | 429 | undefined,
       inputs: [] as ProviderRequest['messages'][],
       unexpected: 0,
     };
@@ -75,6 +76,13 @@ export async function services(app: ElectronApplication) {
             body: 'private PR body', created_at: date, updated_at: date,
           };
           if (url.pathname === '/repos/acme/demo/pulls' && url.searchParams.get('state') === 'open') {
+            if (state.previewFailure) {
+              const status = state.previewFailure;
+              state.previewFailure = undefined;
+              return new Response('private error ' + keys.github, {
+                status, headers: status === 429 ? { 'Retry-After': '4' } : {},
+              });
+            }
             return Response.json([pull]);
           }
           if (url.pathname === '/repos/acme/demo/pulls/42') {

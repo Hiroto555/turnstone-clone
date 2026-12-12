@@ -24,18 +24,30 @@ export function Routines({ api, thread, bots, openChat }: {
   const [repository, setRepository] = useState('');
   const [pulls, setPulls] = useState<PullRequest[]>();
   const [loading, setLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [retryAt, setRetryAt] = useState<number>();
   const [child, setChild] = useState('');
   const [minutes, setMinutes] = useState(60);
   const [request, setRequest] = useState<Request>();
-  const [error, setError] = useState('');
+  const [listFailed, setListFailed] = useState(false);
   const threadId = thread.thread.id;
   const candidates = bots.filter(b => b.id !== thread.thread.botId);
   const deliveries = thread.messages.filter(message => message.role === 'assistant');
   useEffect(() => {
+    if (!retryAt) return;
+    const expire = () => setRetryAt(undefined);
+    const timer = window.setTimeout(expire, retryAt - Date.now());
+    const onFocus = () => { if (Date.now() >= retryAt) expire(); };
+    window.addEventListener('focus', onFocus);
+    return () => { clearTimeout(timer); window.removeEventListener('focus', onFocus); };
+  }, [retryAt]);
+  useEffect(() => {
     let active = true;
     const load = () => void api.listRoutines({}).then(list => {
-      if (active) setRoutines(list.filter(routine => routine.threadId === threadId));
-    }).catch(() => { if (active) setError('定期実行を取得できませんでした。'); });
+      if (!active) return;
+      setListFailed(false);
+      setRoutines(list.filter(routine => routine.threadId === threadId));
+    }).catch(() => { if (active) setListFailed(true); });
     load();
     const timer = window.setInterval(load, 30_000);
     return () => { active = false; clearInterval(timer); };
@@ -62,7 +74,7 @@ export function Routines({ api, thread, bots, openChat }: {
   }
   return <section className="scroll"><div className="page">
     <h2>GitHub PR 監視</h2><p>読み取り専用 · 新しい PR の調査結果をこのスレッドに配信します。</p>
-    {error && <p role="alert">{error}</p>}
+    {listFailed && <p role="alert">定期実行を取得できませんでした。</p>}
     {routines.map(r => <div key={r.id} className="card">
       <div className="row"><strong>{r.repository}</strong>
         <button onClick={() => toggle(r)}>{r.enabled ? '停止' : '再開'}</button></div>
@@ -72,19 +84,33 @@ export function Routines({ api, thread, bots, openChat }: {
     <div className="card">
       <form onSubmit={async e => {
         e.preventDefault();
+        if (loading || retryAt) return;
         setLoading(true);
-        setError('');
+        setPreviewError('');
         setPulls(undefined);
-        try { setPulls(await api.listPullRequests(repository)); }
-        catch { setError('PR を取得できません。リポジトリと GitHub の読み取り権限を確認してください。'); }
-        finally { setLoading(false); }
+        try {
+          const result = await api.listPullRequests(repository);
+          if (Array.isArray(result)) setPulls(result);
+          else if (result.code === 'auth_required') {
+            setPreviewError('PR を取得できません。GitHub の接続設定と読み取り権限を確認してください。');
+          } else if (result.retryAfterMs !== null) {
+            setRetryAt(Date.now() + result.retryAfterMs);
+          } else {
+            setPreviewError('GitHub の利用制限に達しました。時間をおいて再度お試しください。');
+          }
+        } catch {
+          setPreviewError('PR を取得できません。リポジトリ名と通信状況を確認し、再度お試しください。');
+        } finally { setLoading(false); }
       }}>
         <label>リポジトリ
           <input placeholder="owner/repository" maxLength={256} required value={repository} disabled={loading}
-            onChange={e => { setRepository(e.target.value.trim()); setPulls(undefined); }}/>
+            onChange={e => { setRepository(e.target.value.trim()); setPulls(undefined); setPreviewError(''); }}/>
         </label>
+        {previewError && <p role="alert">{previewError}</p>}
+        {retryAt && <p role="alert">GitHub の利用制限により待機中です。
+          再取得の目安：{new Date(retryAt).toLocaleString('ja-JP')}</p>}
         <div className="actions">
-          <button disabled={loading}>{loading ? '取得中…' : 'PR 一覧を取得'}</button>
+          <button disabled={loading || !!retryAt}>{loading ? '取得中…' : 'PR 一覧を取得'}</button>
           <button type="button" disabled={loading} onClick={demo}>
             デモ実行（{pulls?.length ? '最大 20 件' : 'サンプル PR'}）
           </button>

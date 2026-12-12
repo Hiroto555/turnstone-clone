@@ -91,6 +91,52 @@ test('IPC key import and Codex status expose only public metadata across reload'
   await expect(readFile(join(profile, 'vault/openai.bin'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+test('GitHub preview separates permissions from an active cooldown and recovers without early GETs', async ({ app, page }) => {
+  const native = await services(app);
+  await importKey(page, native, 'github');
+  await addBot(page, 'Watcher');
+  await newThread(page);
+  await button(page, '定期実行').click();
+  const preview = button(page, 'PR 一覧を取得');
+  const repository = page.getByLabel('リポジトリ');
+  const alert = page.getByRole('alert');
+  await repository.fill('invalid');
+  await preview.click();
+  await expect(alert).toContainText('リポジトリ名');
+  await expect(alert).not.toContainText('読み取り権限');
+  await repository.fill('acme/demo');
+  await expect(alert).toHaveCount(0);
+  await native.evaluate(state => { state.previewFailure = 403; });
+  await preview.click();
+  await expect(alert).toContainText('読み取り権限');
+  await expect(alert).not.toContainText('待機');
+  await native.evaluate(state => { state.previewFailure = 429; });
+  await preview.click();
+  await expect(alert).toContainText('GitHub の利用制限');
+  await expect(alert).not.toContainText('読み取り権限');
+  await expect(preview).toBeDisabled();
+  await button(page, 'チャット').click();
+  await button(page, '定期実行').click();
+  await repository.fill('acme/demo');
+  await preview.click();
+  await expect(alert).toContainText('待機中');
+  await expect(alert).toContainText(/再取得の目安：.*\d+:\d+:\d+/);
+  await expect(alert).not.toContainText('読み取り権限');
+  await expect(preview).toBeDisabled();
+  await repository.fill('acme/other');
+  await expect(preview).toBeDisabled();
+  await repository.fill('acme/demo');
+  await checkBoundary(page);
+  await expect(preview).toBeEnabled();
+  await expect(alert).toHaveCount(0);
+  expect(await native.evaluate(state => state.github)).toEqual(Array(2).fill('GET /repos/acme/demo/pulls'));
+  await preview.click();
+  await expect(page.getByRole('listitem').filter({ hasText: '#42' })).toContainText('Restore SSE [非表示]');
+  await expect(page.getByText(/待機中|読み取り権限|利用制限/)).toHaveCount(0);
+  expect(await native.evaluate(state => state.github)).toEqual(Array(3).fill('GET /repos/acme/demo/pulls'));
+  expect(await native.evaluate(state => state.unexpected)).toBe(0);
+});
+
 test('GitHub preview is read only, strips the PR body and masks key-shaped titles at IPC', async ({ app, page }) => {
   const native = await services(app);
   await importKey(page, native, 'github');
