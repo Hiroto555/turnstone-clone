@@ -2,7 +2,7 @@ import {
   MAX_RETRY_AFTER_MS, PullRequestSchema, RoutineScanSchema, TimestampSchema,
   type PullRequest, type RoutineScan, type RoutineScheduler,
 } from '@turnstone/shared';
-import { GitHubCooldownError, type GitHubCooldown } from './github.js';
+import { GitHubCooldownError, GitHubDetailNotFoundError, type GitHubCooldown } from './github.js';
 import { invalid, ProviderError } from './stream.js';
 
 interface RoutineReader {
@@ -54,18 +54,30 @@ export class PullRequestScheduler implements RoutineScheduler {
       if (!routine) continue;
       this.active.add(routine.id);
       try {
+        let missing: GitHubDetailNotFoundError | undefined;
         for await (const pr of this.reader.listOpen(routine.repository, signal, this.store.githubCooldown)) {
           signal.throwIfAborted();
           if (pr.repository !== routine.repository || !PullRequestSchema.safeParse(pr).success) invalid();
           if (this.store.has?.(routine, pr.number)) continue;
-          const detail = this.store.has
-            ? await this.reader.get(routine.repository, pr.number, signal, this.store.githubCooldown) : pr;
+          let detail = pr;
+          if (this.store.has) {
+            try {
+              detail = await this.reader.get(routine.repository, pr.number, signal, this.store.githubCooldown);
+            } catch (error) {
+              signal.throwIfAborted();
+              // A second 404 may mean lost repository access. Don't probe the entire list.
+              if (missing || !(error instanceof GitHubDetailNotFoundError)) throw error;
+              missing = error;
+              continue;
+            }
+          }
           signal.throwIfAborted();
           if (detail.repository !== routine.repository || detail.number !== pr.number ||
             !PullRequestSchema.safeParse(detail).success) invalid();
           this.store.enqueue(routine, pr.number, prompt(detail));
         }
         signal.throwIfAborted();
+        if (missing) throw missing;
         this.store.success(routine, now);
       } catch (cause) {
         signal.throwIfAborted();
