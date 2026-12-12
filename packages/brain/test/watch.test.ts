@@ -81,6 +81,8 @@ it('recovers missed events by rescanning and isolates listener errors and mutati
   const errors = vi.fn();
   const { store, seed, path } = await fixture({ onWatchError: errors });
   await seed(put('a'));
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const reads = vi.spyOn(store, 'read');
   const unavailable = vi.spyOn(fs, 'watch').mockImplementation(() => { throw new Error('unavailable'); });
   const stopBad = store.watch(shared, snapshot => {
     snapshot.entries.length = 0;
@@ -90,12 +92,25 @@ it('recovers missed events by rescanning and isolates listener errors and mutati
   const seen: BrainSnapshot[] = [];
   const stop = store.watch(shared, s => seen.push(s));
   try {
+    // The second subscription queues a rescan only once the first scan finishes,
+    // behind the first explicit read. Drain it before writeFile truncates the file.
     await store.read(shared);
+    await store.read(shared);
+    expect(reads.mock.settledResults.map(r => r.type)).not.toContain('incomplete');
+    reads.mockClear();
     await writeFile(path, (await readFile(path, 'utf8')).replace('\na\n', '\nhuman\n'));
+    expect(seen).toEqual([]);
+    expect(errors).toHaveBeenCalledExactlyOnceWith(new Error('unavailable'));
+    vi.advanceTimersByTime(1000);
+    expect(reads).toHaveBeenCalledExactlyOnceWith(shared);
     await vi.waitFor(() => expect(seen[0]?.entries[0]?.markdown).toBe('human'), { timeout: 3000 });
+    expect(seen).toHaveLength(1);
     expect(errors).toHaveBeenCalledTimes(2);
+    expect(errors).toHaveBeenLastCalledWith(new Error('listener'));
   } finally {
     stop();
     stopBad();
+    reads.mockRestore();
+    vi.useRealTimers();
   }
 });
