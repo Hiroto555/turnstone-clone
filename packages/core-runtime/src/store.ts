@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { McpRegistration, OperationLookup } from '@turnstone/shared/operation-ledger';
+import { operationId, type McpRegistration, type OperationLookup } from '@turnstone/shared/operation-ledger';
 import {
   DelegationInputSchema, GenerationDelegationSchema, IdSchema, LeaseSchema, MAX_FANOUT,
   MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
@@ -170,7 +170,14 @@ export class RuntimeStore extends Services {
   }
 
   fail(lease: Lease, code: string) {
-    return this.transaction(now => this.transition(this.owned(lease, now), 'failed', now, IdSchema.parse(code)));
+    return this.transaction(now => {
+      const run = this.owned(lease, now);
+      // Transport cleanup may outlive the deadline after the receipt has committed.
+      if ((code === 'timeout' || code === 'delivery_failed') &&
+          this.operations.get(operationId(run.id, 'write'))?.state === 'confirmed')
+        return this.transition(run, 'succeeded', now, null, 'confirmed');
+      return this.transition(run, 'failed', now, IdSchema.parse(code));
+    });
   }
 
   retry(lease: Lease, delayMs = 0) {

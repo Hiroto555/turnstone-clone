@@ -8,7 +8,8 @@ import { database, profile, seed, serve, token } from './fixtures.js';
 const secret = 'vault-canary';
 const receipt = { state: 'confirmed', externalRef: 'event-7' } as const;
 
-function registration(reply: () => Promise<unknown>, approve: McpOptions['approve'] = async () => true) {
+function registration(reply: () => Promise<unknown>, approve: McpOptions['approve'] = async () => true,
+  cleanup?: () => Promise<Response>) {
   return registerMcpWrites({
     knownSecrets: () => [secret],
     approve, target: 'calendar', account: 'test', version: 'v1',
@@ -16,9 +17,11 @@ function registration(reply: () => Promise<unknown>, approve: McpOptions['approv
     transport: {
       kind: 'http', endpoint: 'https://example.org/mcp', token: async () => secret,
       async fetch(_, init) {
+        if (init.method === 'DELETE' && cleanup) return cleanup();
         const { method, id } = await new Response(init.body).json();
         if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id,
-          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } });
+          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } },
+        cleanup ? { headers: { 'Mcp-Session-Id': 'session' } } : {});
         if (method === 'notifications/initialized') return new Response(null, { status: 202 });
         return Response.json({ jsonrpc: '2.0', id, result: await reply() });
       },
@@ -47,6 +50,18 @@ it('requires a live attempt and one-shot approval, not just an authorized model'
     const bytes = readFileSync(join(dataDir, 'runtime.sqlite' + suffix));
     for (const canary of [secret, token, 'private-title']) expect(bytes.includes(canary)).toBe(false);
   }
+});
+
+it('keeps a committed receipt successful when the deadline interrupts MCP cleanup', async () => {
+  const send = vi.fn(async () => ({ content: [], structuredContent: { externalRef: receipt.externalRef } }));
+  const cleanup = vi.fn(() => new Promise<Response>(() => {}));
+  const { store } = await serve({ mcp: registration(send, undefined, cleanup), requestTimeoutMs: 500 });
+  const run = store.startRun('write', seed(store).input);
+  await expect.poll(() => cleanup.mock.calls.length).toBe(1);
+  expect(store.getOperation(operationId(run.id, 'write'))).toMatchObject(receipt);
+  await expect.poll(() => store.getRun(run.id).status).toBe('succeeded');
+  expect(store.getRun(run.id)).toMatchObject({ attempt: 1, result: 'confirmed', errorCode: null });
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it('fences a lost owner between uncertain settlement and run completion before allowing lookup', async () => {
