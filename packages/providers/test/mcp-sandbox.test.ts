@@ -51,6 +51,7 @@ function http(reply: (id: string) => Response | Promise<Response> = id => json(i
   const bodies: string[] = [];
   const calls = vi.fn(reply);
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+    if (init.method === 'DELETE') return new Response(null, { status: 204 });
     const body = await new Response(init.body).text();
     bodies.push(body);
     const { id, method } = JSON.parse(body);
@@ -129,6 +130,48 @@ it('sends a single tools/call across concurrent approvals, pins the account and 
   expect(restored).toMatchObject({ state: 'confirmed', ...receipt, attempt: 1 });
   expect(calls).toHaveBeenCalledTimes(1);
   await expect(host.write(request, permits[0]!, signal)).rejects.toThrow('auth_required');
+});
+
+it.each(['success', 'stop', 'cleanupFailure', 'stateless'])('closes only negotiated HTTP sessions: %s', async mode => {
+  const controller = new AbortController();
+  const { transport, calls } = http(id => {
+    if (mode === 'stop') controller.abort();
+    return json(id, { content: [], structuredContent: receipt });
+  });
+  const remove = vi.fn(async (url: string, init: RequestInit) => {
+    if (mode === 'cleanupFailure') throw Error(secret);
+    return transport.fetch(url, init);
+  });
+  const host = sandbox({ ...transport, fetch: async (url, init) => {
+    if (init.method === 'DELETE') return remove(url, init);
+    const reply = await transport.fetch(url, init);
+    if (mode === 'stateless') reply.headers.delete('Mcp-Session-Id');
+    return reply;
+  } });
+  const result = await host.write(request, await host.requestApproval(request, signal), controller.signal);
+  expect(result.state).toBe(mode === 'stop' ? 'uncertain' : 'confirmed');
+  expect(calls).toHaveBeenCalledTimes(1);
+  expect(remove).toHaveBeenCalledTimes(mode === 'stateless' ? 0 : 1);
+  if (mode !== 'stateless') {
+    const [url, init] = remove.mock.calls[0]!;
+    expect(url).toBe(transport.endpoint);
+    expect(init).toMatchObject({ redirect: 'error', headers: { 'Mcp-Session-Id': 'session-1',
+      'MCP-Protocol-Version': initialized.protocolVersion, Authorization: 'Bearer ' + credential } });
+    expect(init.body).toBeUndefined();
+    expect(init.signal).not.toBe(controller.signal);
+  }
+});
+
+it('keeps unresolved effects fenced across permission revisions and new operation IDs', async () => {
+  const { transport, calls } = http(() => new Response(null, { status: 202 }));
+  const original = sandbox(transport);
+  const grant = await original.requestApproval(request, signal);
+  expect((await original.write(request, grant, signal)).state).toBe('uncertain');
+  const updated = sandbox(transport, { version: 'v2' });
+  const retry = { ...request, operationId: operationId('replacement', 'calendar') };
+  await expect(updated.write(retry, await updated.requestApproval(retry, signal), signal)).rejects.toThrow();
+  expect(ledger.get(retry.operationId)).toBeUndefined();
+  expect(calls).toHaveBeenCalledTimes(1);
 });
 
 it('rechecks the attempt after async setup and refuses unpinned HTTP endpoints', async () => {

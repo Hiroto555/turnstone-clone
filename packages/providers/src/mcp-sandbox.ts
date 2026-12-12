@@ -134,8 +134,9 @@ export class McpSandbox {
     for (const id of [target, version, account, operationId, runId, tool]) checkPublic(id, secrets);
     const data = dto(policy.input, args, secrets);
     const location = transport.kind === 'http' ? transport.endpoint : transport.launcher;
+    // Permission revisions invalidate approvals, not evidence of an unresolved effect.
     const inputHash = createHash('sha256').update(JSON.stringify([
-      version, target, account, transport.kind, location, tool, data,
+      target, account, transport.kind, location, tool, data,
     ])).digest('hex');
     return Object.freeze({ target, account, version, operationId, runId, attempt, tool, arguments: data, inputHash });
   }
@@ -187,7 +188,7 @@ export class McpSandbox {
             isCurrent(runId, attempt) !== true)
           throw new ProviderError('auth_required');
       };
-      if (grant.scope.operationId !== operationId || grant.scope.inputHash !== inputHash ||
+      if (grant.scope.version !== scope.version || grant.scope.operationId !== operationId || grant.scope.inputHash !== inputHash ||
           grant.scope.runId !== runId || grant.scope.attempt !== attempt) throw new ProviderError('auth_required');
       authorize();
       const previous = ledger.get(operationId);
