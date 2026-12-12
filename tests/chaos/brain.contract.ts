@@ -65,6 +65,7 @@ export function brainContracts(open: (dir: string) => Promise<BrainTarget> | Bra
       expect(result.conflicts).toEqual([{ id: 'id0', reason: 'deleted' }]);
       expect(result.snapshot.entries).toEqual([entry('new', 'same')]);
       expect(result.snapshot.tombstones).toHaveLength(257);
+      expect(await (await t.restart()).read(shared)).toEqual(result.snapshot);
     });
 
     test('conflicting edit and delete keep human values; disjoint put survives', async () => {

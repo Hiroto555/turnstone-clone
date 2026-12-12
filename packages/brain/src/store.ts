@@ -4,7 +4,7 @@ import {
   type BrainResult, type BrainScope, type BrainSnapshot, type BrainStore,
 } from '@turnstone/shared';
 import { checkScope, digest, parseDocumentFile, serialize } from './document.js';
-import { atomicWrite, cleanupInterruptedWrites, profileRoot, readText, scopeFile, serialized, type ScopeFile } from './files.js';
+import { atomicWrite, cleanupInterruptedWrites, profileRoot, readText, scopeFile, serialized, type PublicationPhase, type ScopeFile } from './files.js';
 import { confirm, load, readJournal, saveJournal } from './journal.js';
 import { merge, type Commit } from './merge.js';
 import { Watcher } from './watcher.js';
@@ -13,6 +13,7 @@ export interface BrainOptions {
   /** Restrict private operations to the authenticated bot. Omit only for the trusted Core. */
   botId?: string;
   onWatchError?: (error: unknown) => void;
+  onPublication?: (scope: BrainScope, phase: PublicationPhase) => void;
 }
 
 export class FileBrainStore implements BrainStore {
@@ -21,10 +22,12 @@ export class FileBrainStore implements BrainStore {
   readonly #watchers = new Map<string, Watcher>();
   readonly #recovered = new Set<string>();
   readonly #onError: (error: unknown) => void;
+  readonly #onPublication: BrainOptions['onPublication'];
 
   constructor(profileDir: string, options: BrainOptions = {}) {
     this.#botId = options.botId === undefined ? undefined : IdSchema.parse(options.botId);
     this.#root = profileRoot(profileDir);
+    this.#onPublication = options.onPublication;
     this.#onError = options.onWatchError ?? (() => process.emitWarning('Brain watch failed'));
   }
 
@@ -85,7 +88,7 @@ export class FileBrainStore implements BrainStore {
         const published = await atomicWrite(file.path, next, async () => {
           const latest = await readText(file.path);
           return digest(latest ?? '') === snapshot.digest && (latest === null) === (text === null);
-        });
+        }, phase => this.#onPublication?.(file.scope, phase));
         if (!published) {
           state.pending = null;
           await saveJournal(file, state);

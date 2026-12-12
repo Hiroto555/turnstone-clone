@@ -88,7 +88,6 @@ async function writeAll(file: FileHandle, bytes: Buffer) {
     if (bytesWritten <= 0) throw new Error('Brain write made no progress');
     offset += bytesWritten;
   }
-  await file.sync();
 }
 
 function tempPrefix(path: string) {
@@ -109,7 +108,10 @@ export async function cleanupInterruptedWrites(file: ScopeFile) {
   }
 }
 
-export async function atomicWrite(path: string, text: string, beforeRename?: () => Promise<boolean>) {
+export type PublicationPhase = 'written' | 'synced' | 'published' | 'durable';
+
+export async function atomicWrite(path: string, text: string, beforeRename?: () => Promise<boolean>,
+  observe?: (phase: PublicationPhase) => void) {
   const dir = dirname(path);
   const temp = join(dir, tempPrefix(path) + randomUUID() + '.tmp');
   checkFile(path);
@@ -119,6 +121,9 @@ export async function atomicWrite(path: string, text: string, beforeRename?: () 
     let original;
     try {
       await writeAll(file, Buffer.from(text));
+      observe?.('written');
+      await file.sync();
+      observe?.('synced');
       original = await file.stat();
     } finally {
       await file.close();
@@ -132,9 +137,11 @@ export async function atomicWrite(path: string, text: string, beforeRename?: () 
     checkFile(path);
     await fs.rename(temp, path);
     published = true;
+    observe?.('published');
     if (process.platform !== 'win32') {
       const directory = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       try { await directory.sync(); } finally { await directory.close(); }
+      observe?.('durable');
     }
     return true;
   } finally {

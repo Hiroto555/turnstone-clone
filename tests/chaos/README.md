@@ -1,4 +1,4 @@
-# OSS 回帰試験（Wave 2）
+# OSS 回帰試験と実パッケージの障害注入
 
 リポジトリのルートで Node 22.24.0、pnpm 10.34.10 を使う。外部サービス、認証情報、Electron は不要。
 
@@ -7,21 +7,17 @@ pnpm install --frozen-lockfile
 pnpm test:chaos
 ```
 
-専用の Vitest 設定で `@turnstone/shared` をビルドする。通常の `pnpm test` はこのディレクトリを収集しないため、CI でも別ステップとして実行する。
+専用の Vitest 設定で shared、core-runtime、brain、providers を依存順にビルドする。通常の `pnpm test` はこのディレクトリを収集しないため、CI でも別ステップとして実行する。
 `reference.test.ts` の合格は**試験と参照実装の確認**であって、製品の合格ではない。
 
-## Wave 3 で対象を追加する
+## 実装版
+
+`pnpm test:chaos live-` は実装版だけを実行する。Core は SQLite とループバック HTTP/SSE、Brain は実ファイルと chokidar を使う。各プロセスはビルドしたパッケージを読み込む。
+OAuth の鍵ストア・発行元、GitHub の HTTP 応答、モデル・再開 RPC はローカルの模擬境界に置き換える。UI の検証対象はデスクトップ本体ではなく取得用 HTTP レスポンス。
 
 `*.contract.ts` の関数は、対象を引数に取って同じ Vitest の試験を登録する。
 新しい `*.test.ts` から必要な関数だけを呼び、公開 API への変換と障害注入をアダプタに置く。
-たとえば Brain では以下のように登録する（`connectBrain` は統合側が用意する）。
-
-```ts
-import { brainContracts } from './brain.contract.js';
-import { connectBrain } from './adapters/brain.js';
-
-brainContracts(connectBrain);
-```
+登録例は [Brain の実装版](./live-brain.test.ts) を参照。
 
 参照版と実装版を同時に走らせる。実装が未対応のときに参照版へ自動で切り替えない。
 試験ごとに新しい一時プロファイルを使い、再起動時だけ同じものを開く。監視や接続の終了処理は `onTestFinished` に登録する。

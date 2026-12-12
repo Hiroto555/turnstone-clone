@@ -5,6 +5,7 @@ export { OpenAIProvider, type OpenAIOptions } from './openai.js';
 export * from './oauth.js';
 export { createLogger } from './logger.js';
 export { CodexProvider } from './codex.js';
+export { ResumableConversation, type SessionTransport } from './conversation.js';
 export type { CodexOptions } from './codex-rpc.js';
 export { GitHubPullRequestReader, type GitHubOptions } from './github.js';
 export { PullRequestScheduler, type RoutineStore } from './routines.js';
