@@ -1,0 +1,144 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync,
+} from 'node:fs';
+import fs, { type FileHandle } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { BrainScopeSchema, type BrainScope } from '@turnstone/shared';
+
+function checkDirectory(path: string) {
+  if (!lstatSync(path).isDirectory() || realpathSync.native(path) !== path) {
+    throw new Error('Unsafe Brain directory');
+  }
+}
+
+export function profileRoot(profileDir: string) {
+  const path = resolve(profileDir);
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (!lstatSync(path).isDirectory()) throw new Error('Invalid Brain profile');
+  return realpathSync.native(path);
+}
+
+function subdirectory(parent: string, name: string) {
+  const path = join(parent, name);
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    mkdirSync(path, { mode: 0o700 });
+    if (process.platform !== 'win32') {
+      const fd = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY);
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+    }
+  }
+  checkDirectory(path);
+  return path;
+}
+
+export function scopeFile(root: string, input: BrainScope, botId?: string) {
+  const scope = BrainScopeSchema.parse(input);
+  if (scope.kind === 'bot' && botId !== undefined && scope.botId !== botId) {
+    throw new Error('Private Brain scope denied');
+  }
+  checkDirectory(root);
+  const brain = subdirectory(root, 'brain');
+  const dir = scope.kind === 'shared' ? brain : subdirectory(brain, 'bots');
+  const name = scope.kind === 'shared' ? 'shared.md' : scope.botId + '.md';
+  return {
+    scope, dir, name, path: join(dir, name),
+    state: join(dir, '.' + name + '.state.json'),
+    previous: join(dir, '.' + name + '.previous'),
+  };
+}
+export type ScopeFile = ReturnType<typeof scopeFile>;
+
+export function checkFile(path: string) {
+  checkDirectory(dirname(path));
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(path) !== path)) {
+    throw new Error('Unsafe Brain file');
+  }
+  return stat;
+}
+
+export async function readText(path: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!checkFile(path)) return null;
+    const file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    if (!file) continue;
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.nlink !== 1) continue;
+      const data = await file.readFile();
+      const current = checkFile(path);
+      if (current && stat.ino === current.ino && stat.dev === current.dev &&
+          stat.ctimeMs === current.ctimeMs && data.length === current.size) {
+        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+      }
+    } finally {
+      await file.close();
+    }
+  }
+  throw new Error('Brain file changed during read');
+}
+
+async function writeAll(file: FileHandle, bytes: Buffer) {
+  for (let offset = 0; offset < bytes.length;) {
+    const { bytesWritten } = await file.write(bytes, offset, bytes.length - offset);
+    if (bytesWritten <= 0) throw new Error('Brain write made no progress');
+    offset += bytesWritten;
+  }
+  await file.sync();
+}
+
+export async function atomicWrite(path: string, text: string, beforeRename?: () => Promise<boolean>) {
+  const dir = dirname(path);
+  const temp = join(dir, '.' + randomUUID() + '.tmp');
+  checkFile(path);
+  const file = await fs.open(temp, 'wx', 0o600);
+  let published = false;
+  try {
+    let original;
+    try {
+      await writeAll(file, Buffer.from(text));
+      original = await file.stat();
+    } finally {
+      await file.close();
+    }
+    if (beforeRename && !await beforeRename()) return false;
+    const current = checkFile(temp);
+    if (!current || current.ino !== original.ino || current.dev !== original.dev ||
+        current.ctimeMs !== original.ctimeMs || current.size !== Buffer.byteLength(text)) {
+      throw new Error('Brain temporary file changed before publication');
+    }
+    checkFile(path);
+    await fs.rename(temp, path);
+    published = true;
+    if (process.platform !== 'win32') {
+      const directory = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try { await directory.sync(); } finally { await directory.close(); }
+    }
+    return true;
+  } finally {
+    if (!published) {
+      checkDirectory(dir);
+      await fs.rm(temp, { force: true });
+    }
+  }
+}
+
+// The profile has one Core writer. Share queues even across bot-bound views.
+const queues = new Map<string, Promise<void>>();
+
+export async function serialized<T>(path: string, work: () => Promise<T>): Promise<T> {
+  const key = path.toLowerCase();
+  const previous = queues.get(key) ?? Promise.resolve();
+  const result = previous.then(work);
+  const tail = result.then(() => {}, () => {});
+  queues.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    if (queues.get(key) === tail) queues.delete(key);
+  }
+}

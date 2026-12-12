@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@turnstone/shared": "workspace:*"
+    "@turnstone/shared": "workspace:*",
+    "yaml": "2.9.1"
   }
 }
