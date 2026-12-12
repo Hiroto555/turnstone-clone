@@ -1,0 +1,22 @@
+{
+  "name": "@turnstone/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && vite build",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@turnstone/shared": "workspace:*",
+    "react": "19.2.9",
+    "react-dom": "19.2.9"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "electron": "44.12.2",
+    "vite": "8.4.2"
+  }
+}
