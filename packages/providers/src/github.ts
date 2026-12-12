@@ -1,7 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { PullRequestSchema, RepositorySchema, type GitHubReader, type PullRequest } from '@turnstone/shared';
+import {
+  MAX_RETRY_AFTER_MS, PullRequestSchema, RepositorySchema, type GitHubReader, type PullRequest,
+} from '@turnstone/shared';
 import { bodyChunks, checkStatus, parseJson, type HttpClient } from './http.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
+
+const PAGE_SIZE = 100;
+const MAX_LIST_REQUESTS = 1000;
+const MAX_SCANS = 3;
+
+type Target = { page: number; budget: { remaining: number } } | { number: number };
 
 export interface GitHubOptions {
   allowedRepositories?: () => readonly string[];
@@ -55,16 +63,42 @@ export class GitHubPullRequestReader implements GitHubReader {
   }
 
   async *listOpen(repository: string, signal: AbortSignal): AsyncGenerator<PullRequest> {
-    for (let page = 1; page <= 1000; page++) {
-      const { data, more } = await this.page(repository, { page }, signal);
-      if (!Array.isArray(data) || data.length > 100) invalid();
-      for (const row of data) {
-        signal.throwIfAborted();
+    const budget = { remaining: MAX_LIST_REQUESTS };
+    const emitted = new Set<number>();
+    const read = async (page: number) => {
+      const { data, more } = await this.page(repository, { page, budget }, signal);
+      if (!Array.isArray(data) || data.length > PAGE_SIZE || (more && !data.length)) invalid();
+      const pulls = data.map(row => {
         if (object(row).state !== 'open') invalid();
-        yield pullRequest(repository, row);
+        return pullRequest(repository, row);
+      });
+      return { pulls, more };
+    };
+
+    for (let scan = 0; scan < MAX_SCANS; scan++) {
+      const seen = new Set<number>();
+      let current = await read(1);
+      for (let page = 1; ; page++) {
+        let next;
+        if (current.more && current.pulls.length === PAGE_SIZE) {
+          // A close can shift an unseen PR behind the next offset without any duplicate.
+          // Bracket the next read with matching page identities, or restart at page one.
+          next = await read(page + 1);
+          const check = await read(page);
+          if (!check.more || current.pulls.some((pr, i) => pr.number !== check.pulls[i]?.number)) break;
+        }
+        if (page > 1 && !current.pulls.length) invalid();
+        for (const pr of current.pulls) {
+          signal.throwIfAborted();
+          if (seen.has(pr.number)) invalid();
+          seen.add(pr.number);
+          if (emitted.has(pr.number)) continue;
+          emitted.add(pr.number);
+          yield pr;
+        }
+        if (!current.more) return;
+        current = next ?? await read(page + 1);
       }
-      if (!more) return;
-      if (data.length === 0) invalid();
     }
     invalid();
   }
@@ -77,17 +111,22 @@ export class GitHubPullRequestReader implements GitHubReader {
     return result;
   }
 
-  private async page(repository: string, target: { page: number } | { number: number }, signal: AbortSignal) {
+  private checkRead(repository: string, path: string) {
+    if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
+    const remaining = this.blockedUntil - this.now();
+    if (remaining > 0) throw new ProviderError('rate_limit', remaining);
+  }
+
+  private async page(repository: string, target: Target, signal: AbortSignal) {
     if (!RepositorySchema.safeParse(repository).success) invalid();
     const suffix = 'number' in target ? '/' + target.number
-      : '?state=open&sort=created&direction=asc&per_page=100&page=' + target.page;
+      : '?state=open&sort=created&direction=asc&per_page=' + PAGE_SIZE + '&page=' + target.page;
     const url = this.listUrl(repository) + suffix;
     const path = url.split('?')[0]!;
     for (let attempt = 0; ; attempt++) {
       if (signal.aborted) throw new ProviderError('cancelled');
-      if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
-      const remaining = this.blockedUntil - this.now();
-      if (remaining > 0) throw new ProviderError('rate_limit', remaining);
+      this.checkRead(repository, path);
+      if ('page' in target && target.budget.remaining-- <= 0) invalid();
       const deadline = AbortSignal.timeout(this.options.timeoutMs ?? 20_000);
       const combined = AbortSignal.any([signal, deadline]);
       try {
@@ -100,11 +139,17 @@ export class GitHubPullRequestReader implements GitHubReader {
           headers.Authorization = 'Bearer ' + token;
         }
         combined.throwIfAborted();
-        if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
+        this.checkRead(repository, path);
         const response = await abortable((this.options.fetch ?? fetch)(url, {
           method: 'GET', redirect: 'error', headers, signal: combined,
         }), combined);
-        checkStatus(response, this.now());
+        const now = this.now();
+        checkStatus(response, now);
+        if (response.headers.get('x-ratelimit-remaining') === '0') {
+          const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+          const wait = reset > now ? Math.min(Math.ceil(reset - now), MAX_RETRY_AFTER_MS) : 60_000;
+          this.blockedUntil = Math.max(this.blockedUntil, now + wait);
+        }
         // Never follow the URL in Link; rebuild the next page on the pinned host.
         const more = /;\s*rel="next"/i.test(response.headers.get('link') ?? '');
         return { data: await json(response, combined), more };
