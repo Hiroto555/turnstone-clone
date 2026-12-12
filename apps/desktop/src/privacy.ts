@@ -17,6 +17,13 @@ export function redact(text: string, secrets: readonly string[] = []): string {
 // Only traverse validated, acyclic DTOs. Never serialize raw diagnostics or errors.
 export function publicData<T>(data: T, secrets: readonly string[] = []): T {
   return JSON.parse(JSON.stringify(data, (key, value) => {
+    if (key === 'repository' && typeof value === 'string') {
+      // Preserve owner/repository syntax and short names like acme/sk-tools.
+      return value.split('/').map(part => {
+        if (/^(?:sk-|gh[pousr]_|github_pat_|eyJ)[\w.-]{1,11}$/i.test(part) && !secrets.includes(part)) return part;
+        return redact(part, secrets) === part ? part : 'redacted';
+      }).join('/');
+    }
     if (/^(env|headers|authorization|cookie|password|(?:(access|refresh|id)[_-]?)?token|api[_-]?key|secret)$/i.test(key)) return hidden;
     return typeof value === 'string' ? redact(value, secrets) : value;
   })) as T;

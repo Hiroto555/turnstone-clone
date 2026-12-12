@@ -8,6 +8,17 @@ afterEach(() => vi.unstubAllGlobals());
 
 const endpoint = { port: 8888, token: 'only-main' };
 const headers = { 'Content-Type': 'text/event-stream; charset=utf-8' };
+
+it('keeps repository DTOs valid after masking without losing short names or routine IDs', async () => {
+  const routine = { id: 'watch', threadId: 't', childBotId: 'b', repository: 'acme/sk-tools',
+    nextRunAt: 1, lastSuccessAt: null, intervalMs: 60000, enabled: true };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json([
+    routine, { ...routine, id: 'other', repository: 'acme/sk-' + 'private'.repeat(4) },
+  ])));
+  expect(await callCore(endpoint, 'listRoutines', [{}])).toEqual([
+    routine, { ...routine, id: 'other', repository: 'acme/redacted' },
+  ]);
+});
 const frame = (id: number, text: string) => 'id: ' + id + '\r\nevent: run.delta\r\ndata: ' +
   JSON.stringify({ type: 'run.delta', threadId: 't', runId: 'r', attempt: 1, id, text, createdAt: 0 }) + '\r\n\r\n';
 
