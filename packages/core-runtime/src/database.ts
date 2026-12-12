@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { OperationLedger } from '@turnstone/shared/operation-ledger';
 import {
   IdempotencyKeySchema, RuntimeEventSchema, type ApiError, type RuntimeEvent,
 } from '@turnstone/shared';
@@ -59,6 +60,8 @@ type Parse<T> = { parse(input: unknown): T };
 
 export class Ledger {
   protected readonly db: DatabaseSync;
+  protected readonly operations: OperationLedger;
+  protected knownSecrets: () => readonly string[] = () => [];
   private pending: RuntimeEvent[] = [];
   private readonly listeners = new Set<(events: RuntimeEvent[]) => void>();
   private nextCheckpoint = 0;
@@ -75,6 +78,7 @@ export class Ledger {
       if (this.get('PRAGMA journal_mode=WAL')?.journal_mode !== 'wal') throw new Error('wal_required');
       this.db.exec('PRAGMA synchronous=FULL');
       this.migrate(version);
+      this.operations = new OperationLedger(this.db, () => this.knownSecrets());
       // Protect the writer connection; independent repairs are checked by hasOrphans().
       this.db.exec(`CREATE TEMP TRIGGER keep_edges BEFORE DELETE ON delegations
         BEGIN SELECT RAISE(ABORT, 'immutable_edge'); END`);

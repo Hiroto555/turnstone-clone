@@ -7,6 +7,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./operation-ledger": {
+      "types": "./dist/operation-ledger.d.ts",
+      "default": "./dist/operation-ledger.js"
+    },
     "./schema.sql": "./src/schema.sql",
     "./migrations/002-fanouts.sql": "./src/migrations/002-fanouts.sql"
   },
