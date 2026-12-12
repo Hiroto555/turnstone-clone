@@ -138,9 +138,9 @@ export class RuntimeStore extends Services {
     });
   }
 
-  private owned(lease: Lease, now: number, release = false) {
-    // A retiring worker can still hand back its own unexpired attempt during shutdown.
-    if (!this.canClaim() && !(release && this.get(
+  private owned(lease: Lease, now: number, draining = false) {
+    // During shutdown still record streaming evidence or release our own unexpired attempt.
+    if (!this.canClaim() && !(draining && this.get(
       'SELECT 1 FROM lease_processes WHERE run_id=? AND generation=?', lease.runId, this.generation,
     ))) throw new StaleLease();
     if (!this.get(`SELECT 1 FROM leases l JOIN runs r ON r.id=l.run_id AND r.attempt=l.attempt
@@ -164,7 +164,7 @@ export class RuntimeStore extends Services {
 
   delta(lease: Lease, text: string) {
     this.transaction(now => {
-      const run = this.owned(lease, now);
+      const run = this.owned(lease, now, true);
       this.append(run.threadId, run.id, now, { type: 'run.delta', attempt: run.attempt, text: mask(text) });
     });
   }
@@ -175,7 +175,7 @@ export class RuntimeStore extends Services {
 
   fail(lease: Lease, code: string) {
     return this.transaction(now => {
-      const run = this.owned(lease, now);
+      const run = this.owned(lease, now, code === 'cancelled');
       // Transport cleanup may outlive the deadline after the receipt has committed.
       if ((code === 'timeout' || code === 'delivery_failed') &&
           this.operations.get(operationId(run.id, 'write'))?.state === 'confirmed')

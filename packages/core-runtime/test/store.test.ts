@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { RuntimeStore, StaleLease } from '../src/index.js';
-import { database, profile, seed } from './fixtures.js';
+import { bot, database, profile, seed } from './fixtures.js';
 
 function setup() {
   const dir = profile();
@@ -326,6 +326,31 @@ it('fences a suspended desktop before its first post-expiry sweep and between re
   expect(current.reconcile().consumed).toBe(1);
   expect(current.claim('worker')).toMatchObject({ runId: child.parentRunId, attempt: 2 });
   expect(db.prepare('SELECT * FROM crash_recoveries').all()).toEqual([]);
+});
+
+it.each(['expiry', 'shutdown'])('keeps late stream evidence when a retired desktop drains at %s', end => {
+  let now = 1000;
+  class Desktop extends RuntimeStore {
+    protected override now() { return now; }
+  }
+  const path = join(profile(), 'runtime.sqlite');
+  const old = new Desktop(path, undefined, desktop);
+  onTestFinished(() => old.close());
+  const { id: botId } = old.createBot('bot', { ...bot, provider: 'openai' });
+  const { id: threadId } = old.createThread('thread', { botId });
+  const run = old.startRun('run', { threadId, prompt: 'question' });
+  const first = old.claim('worker')!;
+  const current = new Desktop(path, undefined, desktop);
+  onTestFinished(() => current.close());
+  old.delta(first, '');
+  if (end === 'shutdown') old.fail(first, 'cancelled');
+  now = first.expiresAt;
+  expect(() => old.delta(first, 'expired')).toThrow(StaleLease);
+  current.reconcile();
+  expect(current.getRun(run.id)).toMatchObject({
+    attempt: 1, status: 'failed', errorCode: end === 'expiry' ? 'interrupted' : 'cancelled',
+  });
+  expect(current.claim('replacement')).toBeUndefined();
 });
 
 it('lets a retiring desktop release its own live lease without waiting for expiry', () => {
