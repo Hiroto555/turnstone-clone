@@ -14,6 +14,14 @@ export interface DurableBrain extends BrainStore {
 const scans = `SELECT r.*, coalesce(s.generation,0) AS generation, s.active
   FROM routines r LEFT JOIN routine_scans s ON s.routine_id=r.id`;
 
+const futureBases = `SELECT r.id, r.next_run_at - c.base_at AS delay, coalesce(l.not_before,0) AS floor
+  FROM routine_cadence c JOIN routines r ON r.id=c.routine_id
+  LEFT JOIN routine_scans s ON s.routine_id=r.id
+  LEFT JOIN legacy_routine_deadlines l ON l.routine_id=r.id
+  WHERE c.base_at>? AND r.enabled=1 AND c.generation=coalesce(s.generation,0)
+    AND r.next_run_at IN (c.base_at, c.base_at+r.interval_ms)
+    AND r.next_run_at>coalesce(l.not_before,0)`;
+
 function routine(row: Record<string, unknown>) {
   return RoutineSchema.parse({
     id: row.id, threadId: row.thread_id, childBotId: row.child_bot_id, repository: row.repository,
@@ -46,6 +54,7 @@ export class Services extends Catalog {
         !Number.isSafeInteger(now + value.intervalMs)) throw new RuntimeError('invalid_request');
       this.run('INSERT INTO routines VALUES (?,?,?,?,?,?,?,NULL)', id, value.threadId, value.childBotId,
         value.repository, value.intervalMs, Number(value.enabled), now);
+      if (value.enabled) this.setCadence(id, 0, now);
       return this.routine(id);
     });
   }
@@ -57,8 +66,12 @@ export class Services extends Catalog {
         (SELECT not_before FROM legacy_routine_deadlines WHERE routine_id=routines.id),0))
         WHERE id=? AND enabled<>?`,
         Number(value.enabled), now, value.routineId, Number(value.enabled));
-      if (changed.changes) this.advanceScan(value.routineId, false);
-      return this.routine(value.routineId);
+      const current = this.routine(value.routineId);
+      if (changed.changes) {
+        const generation = this.advanceScan(current.id, false);
+        this.setCadence(current.id, generation, current.enabled && current.nextRunAt === now ? now : null);
+      }
+      return current;
     });
   }
 
@@ -75,6 +88,28 @@ export class Services extends Catalog {
     return Number(row!.generation);
   }
 
+  private setCadence(id: string, generation: number, base: number | null) {
+    if (base === null) this.run('DELETE FROM routine_cadence WHERE routine_id=?', id);
+    else this.run(`INSERT INTO routine_cadence (routine_id,generation,base_at) VALUES (?,?,?)
+      ON CONFLICT(routine_id) DO UPDATE SET generation=excluded.generation,base_at=excluded.base_at`,
+    id, generation, base);
+  }
+
+  private rebaseCadence(tick: number) {
+    // Avoid writer admission on ordinary ticks. Recheck both the clock and generation under the lock.
+    if (!this.get(futureBases + ' LIMIT 1', tick)) return;
+    this.transaction(dbNow => {
+      const now = Math.max(tick, dbNow);
+      for (const row of this.db.prepare(futureBases).all(now)) {
+        const id = String(row.id);
+        const next = now + Number(row.delay);
+        const floor = Number(row.floor);
+        this.run('UPDATE routines SET next_run_at=? WHERE id=?', Math.max(next, floor), id);
+        this.setCadence(id, this.advanceScan(id, false), next > floor ? now : null);
+      }
+    });
+  }
+
   // Read under the same writer lock as the effect: a toggle can reuse next_run_at.
   private matchingScan(r: RoutineScan, requireActive: boolean) {
     const row = this.get(scans + ' WHERE r.id=? AND r.enabled=1', r.id);
@@ -87,6 +122,7 @@ export class Services extends Catalog {
     this.transaction(() => {
       if (!this.matchingScan(r, true)) return;
       this.run(`UPDATE routines SET ${column}=? WHERE id=?`, TimestampSchema.parse(time), r.id);
+      if (column === 'next_run_at') this.setCadence(r.id, r.generation, null);
       this.run('UPDATE routine_scans SET active=0 WHERE routine_id=?', r.id);
     });
   }
@@ -104,15 +140,20 @@ export class Services extends Catalog {
       },
     },
 
-    due: (now: number): RoutineScan[] => this.db.prepare(scans +
-      ' WHERE r.enabled=1 AND r.next_run_at<=? ORDER BY r.next_run_at,r.rowid',
-    ).all(now).map(row => ({ ...routine(row), generation: Number(row.generation) })),
+    due: (now: number): RoutineScan[] => {
+      this.rebaseCadence(TimestampSchema.parse(now));
+      return this.db.prepare(scans + ' WHERE r.enabled=1 AND r.next_run_at<=? ORDER BY r.next_run_at,r.rowid')
+        .all(now).map(row => ({ ...routine(row), generation: Number(row.generation) }));
+    },
 
     claim: (r: RoutineScan, next: number): RoutineScan | false => this.transaction(() => {
       const current = this.matchingScan(r, false);
       if (!current || next <= current.nextRunAt) return false;
       this.run('UPDATE routines SET next_run_at=? WHERE id=?', TimestampSchema.parse(next), r.id);
-      return { ...current, nextRunAt: next, generation: this.advanceScan(r.id, true) };
+      const generation = this.advanceScan(r.id, true);
+      const base = next - current.intervalMs;
+      this.setCadence(r.id, generation, base >= current.nextRunAt ? base : null);
+      return { ...current, nextRunAt: next, generation };
     }),
 
     has: (r: RoutineScan, pr: number): boolean =>
