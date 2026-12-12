@@ -77,6 +77,11 @@ it.each([[401, 'auth_required'], [503, 'unavailable'], [429, 'rate_limit'], [400
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+it('returns only a normalized error when the key store throws with private details', async () => {
+  const provider = new OpenAIProvider({ apiKey: async () => { throw new Error('private fixture'); } });
+  expect(await collect(provider)).toStrictEqual([{ type: 'error', code: 'unavailable' }]);
+});
+
 it('cancels before key lookup or between deltas and bounds stalled credential reads', async () => {
   const get = vi.fn(apiKey);
   expect(await collect(new OpenAIProvider({ apiKey: get }), AbortSignal.abort())).toEqual([{ type: 'error', code: 'cancelled' }]);

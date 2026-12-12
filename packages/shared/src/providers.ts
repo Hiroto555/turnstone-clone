@@ -35,6 +35,19 @@ export const AuthStatusSchema = z.strictObject({
   status: z.enum(['signed_out', 'ready', 'reauth_required', 'unavailable']),
 });
 export type AuthStatus = z.infer<typeof AuthStatusSchema>;
+
+/** Codex owns the callback and compares state; both callers validate the browser handoff. */
+export function codexLoginUrl(value: string): string {
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:' || url.origin !== 'https://auth.openai.com' ||
+      url.username || url.password || url.pathname !== '/oauth/authorize' || url.hash) {
+    throw new Error('Invalid login');
+  }
+  const states = url.searchParams.getAll('state');
+  if (states.length !== 1 || !states[0] || /[\s\p{Cc}]/u.test(states[0])) throw new Error('Invalid login');
+  return url.href;
+}
+
 export interface AuthController {
   status(provider: AuthStatus['provider']): Promise<AuthStatus>;
   signIn(provider: AuthStatus['provider']): Promise<AuthStatus>;

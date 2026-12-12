@@ -25,6 +25,21 @@ it('reads human YAML, hashes the original bytes and preserves comments and Markd
   expect(await readFile(path, 'utf8')).toContain('# note\r\n');
 });
 
+it('ignores reserved mapping keys without filtering ordinary entry IDs', async () => {
+  const { store, path } = await fixture();
+  await store.read(shared);
+  const text = header.replace('version: 1', 'version: 1\n"__proto__": ignored')
+    .replace('kind: shared', 'kind: shared, constructor: ignored')
+    .replace('[]', '[{id: retired, revision: 1, deletedAt: 1, __proto__: ignored}]');
+  await writeFile(path, text + body);
+  const base = await store.read(shared);
+  expect(base.scope).toStrictEqual(shared);
+  expect(base.tombstones).toStrictEqual([{ id: 'retired', revision: 1, deletedAt: 1 }]);
+  const { snapshot } = await store.commit({ base, changes: [put('constructor'), put('__proto__')] });
+  expect(snapshot.entries.slice(-2).map(entry => entry.id)).toEqual(['constructor', '__proto__']);
+  expect(await store.read(shared)).toEqual(snapshot);
+});
+
 it.each([
   ['empty file', ''],
   ['unmarked', header + 'lost marker\n'],
@@ -32,6 +47,7 @@ it.each([
   ['duplicate ID', header + body + '\n<!-- entry:a -->\n'],
   ['malformed marker', header + body + '\n<!-- entry: -->\n'],
   ['new version', header.replace('version: 1', 'version: 2')],
+  ['unknown field', header.replace('version: 1', 'version: 1\nextra: value')],
   ['duplicate key', header.replace('version: 1', 'version: 1\nversion: 1')],
   ['bad scope', header.replace('kind: shared', 'kind: bot, botId: a')],
   ['tag', header.replace('version: 1', 'version: !!int 1')],
