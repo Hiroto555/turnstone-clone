@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { withMcpSession, type McpTransport } from './mcp-transport.js';
-import { publicId, type Operation, type OperationInput, type OperationLedger } from './operation-ledger.js';
+import {
+  publicId, type McpBindings, type McpCall, type McpRegistration, type McpWrite, type Operation, type OperationInput,
+} from './operation-ledger.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
 
 export type { McpTransport };
+export type { McpCall, McpRegistration, McpWrite };
 type Fields = Readonly<Record<string, 'id' | 'integer' | 'boolean' | 'text'>>;
 type Data = Readonly<Record<string, string | boolean | number>>;
 
@@ -12,8 +15,6 @@ export type McpTool = { name: string; input: Fields } & (
   | { kind: 'read-only'; output: Fields }
   | { kind: 'external-write' }
 );
-export interface McpCall { tool: string; arguments: unknown }
-export interface McpWrite extends McpCall { operationId: string; runId: string; attempt: number }
 export interface McpApprovalScope extends OperationInput {
   account: string;
   version: string;
@@ -21,19 +22,25 @@ export interface McpApprovalScope extends OperationInput {
   arguments: Data;
 }
 
-export interface McpOptions {
+export interface McpOptions extends McpBindings {
   target: string;
   account: string;
   /** Host-controlled revision of the endpoint, account grants and tool definitions. */
   version: string;
   transport: McpTransport;
   tools: readonly McpTool[];
-  ledger: OperationLedger;
-  knownSecrets: () => readonly string[];
-  isCurrent: (runId: string, attempt: number) => boolean;
   /** Trusted host UI, never reachable via tools/call. */
   approve: (scope: Readonly<McpApprovalScope>, signal: AbortSignal) => Promise<boolean>;
   timeoutMs?: number;
+}
+
+/** Only Core supplies lease ownership, profile storage and the combined secret filter. */
+export function registerMcpWrites(options: Omit<McpOptions, 'ledger' | 'isCurrent'>,
+  planWrite: McpRegistration['planWrite']): McpRegistration {
+  return {
+    planWrite, knownSecrets: options.knownSecrets,
+    sandbox: bindings => new McpSandbox({ ...options, ...bindings }),
+  };
 }
 
 declare const permit: unique symbol;
@@ -160,6 +167,11 @@ export class McpSandbox {
         return extract(reply, tool.output, [...secrets, ...knownSecrets()]);
       });
     });
+  }
+
+  async approveAndWrite(request: McpWrite, signal: AbortSignal): Promise<Operation> {
+    const grant = await this.requestApproval(request, signal);
+    return this.write(request, grant, signal);
   }
 
   async write(request: McpWrite, token: McpApproval, signal: AbortSignal): Promise<Operation> {

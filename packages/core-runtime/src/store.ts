@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { McpRegistration, OperationLookup } from '@turnstone/shared/operation-ledger';
 import {
   DelegationInputSchema, GenerationDelegationSchema, IdSchema, LeaseSchema, MAX_FANOUT,
   MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
@@ -40,6 +41,29 @@ export class RuntimeStore extends Services {
     this.leaseMs = leaseMs;
   }
 
+  bindOperations(token: string, registration?: McpRegistration) {
+    this.knownSecrets = () => [token, ...(registration?.knownSecrets() ?? [])];
+    if (!registration) return;
+    // Fence a concurrent cancellation between the sandbox's last check and its INSERT.
+    this.db.exec(`CREATE TEMP TRIGGER require_live_attempt BEFORE INSERT ON external_operations
+      WHEN NOT EXISTS (SELECT 1 FROM leases WHERE run_id=NEW.run_id AND attempt=NEW.attempt)
+      BEGIN SELECT RAISE(ABORT, 'stale_attempt'); END`);
+    const sandbox = registration.sandbox({
+      ledger: this.operations, knownSecrets: this.knownSecrets,
+      isCurrent: (runId, attempt) => !!this.get(`SELECT 1 FROM leases l JOIN lease_processes p USING(run_id)
+        WHERE run_id=? AND attempt=? AND generation=? AND expires_at>?`, runId, attempt, this.generation, this.now()),
+    });
+    return { sandbox, planWrite: registration.planWrite };
+  }
+
+  getOperation(id: string) { return this.operations.get(id); }
+
+  listUncertainOperations() { return this.operations.uncertain(); }
+
+  reconcileOperation(id: string, lookup: OperationLookup) {
+    return this.operations.reconcile(id, lookup);
+  }
+
   override close() {
     try {
       // Even an already-expired attempt must not count against a clean shutdown.
@@ -55,6 +79,15 @@ export class RuntimeStore extends Services {
   private transition(run: Run, status: RunStatus, now: number, errorCode: string | null = null,
     result: string | null = null, availableAt = now) {
     if (!canTransition(run.status, status)) throw new RuntimeError('conflict');
+    if (run.status === 'running' && this.operations.unresolved(run.id)) {
+      if (status === 'waiting_for_child') throw new RuntimeError('conflict');
+      this.operations.recover(run.id, run.attempt);
+      if (status !== 'cancelled') {
+        status = 'failed';
+        result = null;
+        errorCode = 'delivery_uncertain';
+      }
+    }
     this.run('DELETE FROM leases WHERE run_id=?', run.id);
     const change = this.run(`UPDATE runs SET status=?,attempt=attempt+?,updated_at=?,available_at=?,
       error_code=?,result=? WHERE id=? AND status=? AND attempt=?`,
@@ -232,6 +265,10 @@ export class RuntimeStore extends Services {
   }
 
   private recover(run: Run, now: number) {
+    if (this.operations.unresolved(run.id)) {
+      this.transition(run, 'failed', now, 'delivery_uncertain');
+      return;
+    }
     // A lost lease cannot make an already streaming external request safe to resend.
     if (this.bot(run.botId).provider !== 'mock' && this.get(`SELECT 1 FROM events
       WHERE thread_id=? AND run_id=? AND type='run.delta' AND json_extract(payload,'$.attempt')=? LIMIT 1`,
@@ -265,6 +302,18 @@ export class RuntimeStore extends Services {
   // The unresolved edge plus terminal child is the durable, unconsumed notification.
   reconcile() {
     return this.transaction(now => {
+      let recovered = 0;
+      // A dead Core can leave a still-unexpired lease. A second live Core is not a crash.
+      for (const { runId, attempt } of this.operations.inFlight()) {
+        const owner = this.get(`SELECT l.expires_at, p.pid FROM leases l LEFT JOIN lease_processes p USING(run_id)
+          WHERE l.run_id=? AND l.attempt=?`, runId, attempt);
+        if (owner?.pid && Number(owner.expires_at) > now && !processExited(Number(owner.pid))) continue;
+        const current = this.get('SELECT status, attempt FROM runs WHERE id=?', runId);
+        if (current?.status === 'running' && current.attempt === attempt) {
+          this.transition(this.getRun(runId), 'failed', now, 'delivery_uncertain');
+          recovered++;
+        } else this.operations.recover(runId, attempt);
+      }
       const expired = this.db.prepare(`SELECT id FROM runs r LEFT JOIN leases l ON l.run_id=r.id
         WHERE status='running' AND (l.run_id IS NULL OR l.expires_at<=?) LIMIT 128`).all(now);
       for (const row of expired) this.recover(this.getRun(String(row.id)), now);
@@ -278,7 +327,7 @@ export class RuntimeStore extends Services {
         // An earlier failure in this sweep may already have cancelled the subtree.
         if (parent.status === 'waiting_for_child') consumed += this.settle(parent, Number(set.generation), now);
       }
-      return { recovered: expired.length, consumed };
+      return { recovered: recovered + expired.length, consumed };
     });
   }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { operationId } from '@turnstone/shared/operation-ledger';
 import {
   ProviderEventSchema, ProviderRequestSchema, type Lease, type Provider, type ProviderEvent,
   type ProviderRequest, type RoutineScheduler, type Run, type RuntimeEvent,
@@ -93,7 +94,8 @@ export class Worker {
   private readonly maintenance: NodeJS.Timeout;
   private scheduled = false;
 
-  constructor(private readonly store: RuntimeStore, private readonly options: WorkerOptions) {
+  constructor(private readonly store: RuntimeStore, private readonly options: WorkerOptions,
+    private readonly mcp?: ReturnType<RuntimeStore['bindOperations']>) {
     for (const value of [options.concurrency, options.requestTimeoutMs, options.idleTimeoutMs, options.sweepMs]) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647))
         throw new RangeError('invalid_worker_option');
@@ -263,6 +265,14 @@ export class Worker {
 
   private async execute(lease: Lease, signal: AbortSignal, progress: (text: string) => void): Promise<Terminal | undefined> {
     const run = this.store.check(lease);
+    const id = operationId(run.id, 'write');
+    const saved = this.store.getOperation(id);
+    if (saved) {
+      if (saved.state === 'confirmed') return { type: 'done', text: 'confirmed' };
+      await this.write(() => this.store.fail(lease,
+        saved.state === 'failed' ? 'delivery_failed' : 'delivery_uncertain'), signal);
+      return;
+    }
     const bot = this.store.bot(run.botId);
     const children = this.store.summaryChildren(run.id);
     const routine = this.store.routineChild(run);
@@ -271,6 +281,21 @@ export class Worker {
       if (step) {
         await this.write(() => this.store.delegate(lease, step), signal);
         return;
+      }
+      if (this.mcp && !(run.parentRunId && this.store.routineChild(this.store.getRun(run.parentRunId)))) {
+        const plan = this.mcp.planWrite(Object.freeze(run));
+        if (plan) {
+          try {
+            const operation = await this.mcp.sandbox.approveAndWrite({
+              tool: plan.tool, arguments: plan.arguments, operationId: id, runId: run.id, attempt: lease.attempt,
+            }, signal);
+            if (operation.state === 'confirmed') return { type: 'done', text: 'confirmed' };
+          } catch {
+            signal.throwIfAborted();
+          }
+          await this.write(() => this.store.fail(lease, 'delivery_failed'), signal);
+          return;
+        }
       }
     }
     const provider = this.options.providers?.find(p => p.id === bot.provider) ?? (bot.provider === 'mock' ? mock : undefined);

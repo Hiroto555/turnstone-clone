@@ -1,0 +1,114 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { operationId, registerMcpWrites, type McpOptions } from '../../providers/src/index.js';
+import { startRuntime } from '../src/index.js';
+import { database, seed, serve, token } from './fixtures.js';
+
+const secret = 'vault-canary';
+const receipt = { state: 'confirmed', externalRef: 'event-7' } as const;
+
+function registration(reply: () => Promise<unknown>, approve: McpOptions['approve'] = async () => true) {
+  return registerMcpWrites({
+    knownSecrets: () => [secret],
+    approve, target: 'calendar', account: 'test', version: 'v1',
+    tools: [{ name: 'schedule', kind: 'external-write', input: { title: 'text' } }],
+    transport: {
+      kind: 'http', endpoint: 'https://example.org/mcp', token: async () => secret,
+      async fetch(_, init) {
+        const { method, id } = await new Response(init.body).json();
+        if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id,
+          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } });
+        if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: '2.0', id, result: await reply() });
+      },
+    },
+  }, () => ({ tool: 'schedule', arguments: { title: 'private-title' } }));
+}
+
+it('requires a live attempt and one-shot approval, not just an authorized model', async () => {
+  const approve = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const send = vi.fn(async () => ({ content: [{ text: secret }],
+    structuredContent: { externalRef: receipt.externalRef } }));
+  const { store, dataDir } = await serve({ mcp: registration(send, approve), approve: async () => true });
+  const { input } = seed(store);
+  const denied = store.startRun('deny', input);
+  await expect.poll(() => store.getRun(denied.id).status).toBe('failed');
+  expect(send).not.toHaveBeenCalled();
+  expect(store.getOperation(operationId(denied.id, 'write'))).toBeUndefined();
+  const run = store.startRun('allow', input);
+  await expect.poll(() => store.getRun(run.id).status).toBe('succeeded');
+  const id = operationId(run.id, 'write');
+  expect(approve.mock.calls[1]![0]).toMatchObject({ runId: run.id, attempt: 1, operationId: id });
+  expect(store.getOperation(id)).toMatchObject(receipt);
+  expect(store.listUncertainOperations()).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(1);
+  for (const suffix of ['', '-wal']) {
+    const bytes = readFileSync(join(dataDir, 'runtime.sqlite' + suffix));
+    for (const canary of [secret, token, 'private-title']) expect(bytes.includes(canary)).toBe(false);
+  }
+});
+
+it('leaves a lost receipt uncertain until a definitive lookup, even without an MCP registration', async () => {
+  const send = vi.fn(async () => { throw new Error(secret); });
+  const { store, dataDir, close } = await serve({ mcp: registration(send) });
+  const run = store.startRun('write', seed(store).input);
+  const id = operationId(run.id, 'write');
+  await expect.poll(() => store.getRun(run.id).errorCode).toBe('delivery_uncertain');
+  await close();
+  const next = await startRuntime({ token, dataDir });
+  try {
+    const pending = next.store.getOperation(id);
+    expect(pending).toMatchObject({ state: 'uncertain', externalRef: null });
+    expect(await next.store.reconcileOperation(id, async () => { throw new Error(secret); })).toEqual(pending);
+    expect(await next.store.reconcileOperation(id, async () => receipt)).toMatchObject(receipt);
+    expect(next.store.getRun(run.id)).toMatchObject({ status: 'failed', attempt: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { await next.close(); }
+});
+
+it('does not fence a live owner, then fences cancelled I/O and rejects unsafe reconciliation', async () => {
+  const send = vi.fn(() => new Promise<Response>(() => {}));
+  const { store, dataDir } = await serve({ mcp: registration(send) });
+  const { input } = seed(store);
+  const run = store.startRun('write', input);
+  const id = operationId(run.id, 'write');
+  await expect.poll(() => send.mock.calls.length).toBe(1);
+  const other = await startRuntime({ dataDir, token });
+  try {
+    expect(other.store.getOperation(id)?.state).toBe('dispatched');
+    expect(other.store.getRun(run.id).status).toBe('running');
+  } finally { await other.close(); }
+  store.cancelRun('stop', { runId: run.id });
+  expect(store.getRun(run.id).status).toBe('cancelled');
+  expect(store.listUncertainOperations()).toMatchObject([{ operationId: id, externalRef: null }]);
+  for (const externalRef of [secret, token]) {
+    const row = await store.reconcileOperation(id, async () => ({ state: 'confirmed', externalRef }));
+    expect(row).toMatchObject({ state: 'uncertain', externalRef: null });
+  }
+  const failed = await store.reconcileOperation(id, async () => ({ state: 'failed' }));
+  expect(failed.state).toBe('failed');
+  const stale = vi.fn(async () => receipt);
+  expect(await store.reconcileOperation(id, stale)).toEqual(failed);
+  expect(stale).not.toHaveBeenCalled();
+  expect(store.getRun(run.id).status).toBe('cancelled');
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each(['shutdown', 'expiry'] as const)('never retries a dispatched write on %s', async mode => {
+  const send = vi.fn(() => new Promise<Response>(() => {}));
+  const { store, dataDir, close } = await serve({ mcp: registration(send) });
+  const run = store.startRun('write', seed(store).input);
+  await expect.poll(() => send.mock.calls.length).toBe(1);
+  if (mode === 'expiry') {
+    database(dataDir).exec('UPDATE leases SET heartbeat_at=0, expires_at=1');
+    store.reconcile();
+  }
+  await close();
+  const next = await startRuntime({ token, dataDir });
+  try {
+    expect(next.store.getRun(run.id)).toMatchObject({ status: 'failed', attempt: 1, errorCode: 'delivery_uncertain' });
+    expect(next.store.listUncertainOperations()).toMatchObject([{ runId: run.id }]);
+    expect(next.store.claim('retry')).toBeUndefined();
+  } finally { await next.close(); }
+});

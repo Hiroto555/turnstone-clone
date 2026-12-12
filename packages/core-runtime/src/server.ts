@@ -8,6 +8,7 @@ import {
 } from '@turnstone/shared';
 import { retryBusy, RuntimeError } from './database.js';
 import { subscribe } from './events.js';
+import type { McpRegistration } from '@turnstone/shared/operation-ledger';
 import type { DurableBrain } from './services.js';
 import { RuntimeStore } from './store.js';
 import { waitForCleanup, Worker, type WorkerOptions } from './worker.js';
@@ -16,6 +17,7 @@ export interface RuntimeOptions extends WorkerOptions {
   dataDir: string;
   token: string;
   leaseMs?: number;
+  mcp?: McpRegistration;
   openStore?: (path: string, leaseMs?: number) => RuntimeStore;
   onCommit?: Parameters<RuntimeStore['onCommit']>[0];
 }
@@ -125,10 +127,15 @@ export async function startRuntime(options: RuntimeOptions) {
   const store = options.openStore ? options.openStore(path, options.leaseMs) : new RuntimeStore(path, options.leaseMs);
   if (options.onCommit) store.onCommit(options.onCommit);
   let worker: Worker;
+  let mcp: ReturnType<RuntimeStore['bindOperations']>;
+  async function closeStorage() {
+    try { await mcp?.sandbox.close(); } finally { store.close(); }
+  }
   try {
-    worker = new Worker(store, options);
+    mcp = store.bindOperations(options.token, options.mcp);
+    worker = new Worker(store, options, mcp);
   } catch (error) {
-    store.close();
+    await closeStorage();
     throw error;
   }
   const pending = new Set<Promise<void>>();
@@ -153,7 +160,7 @@ export async function startRuntime(options: RuntimeOptions) {
         waitForCleanup(Promise.allSettled(pending), () => options.onDiagnostic?.('storage')),
       ]);
     } finally {
-      store.close();
+      await closeStorage();
     }
   }
   try {

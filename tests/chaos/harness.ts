@@ -1,4 +1,5 @@
 import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,14 @@ export function barrier() {
   let release!: () => void;
   const reached = new Promise<void>(resolve => { release = resolve; });
   return { reached, release };
+}
+
+export async function boot(worker: URL, start: object) {
+  const child = fork(worker, { execArgv: [], timeout: 12_000, killSignal: 'SIGKILL' });
+  const closed = once(child, 'close');
+  child.send({ type: 'start', ...start });
+  const [code, signal] = await closed;
+  if (code !== 0) throw new Error('Core restart failed: ' + (signal ?? code));
 }
 
 // The worker parks at the boundary. Never infer a commit from elapsed time.
