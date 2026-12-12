@@ -13,11 +13,30 @@ it('distinguishes literal Markdown from an unsafe redacted Brain base', async ()
   const scope = { kind: 'shared' };
   const snapshot = (markdown: string) => ({ version: 1, scope, revision: 1, digest: 'a'.repeat(64),
     entries: [{ id: 'a', markdown }], tombstones: [] });
-  const literal = snapshot('code=200 [非表示]');
+  const literal = snapshot('code=200 [非表示]\nExit code=0\nExit code: -1');
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(literal))
     .mockResolvedValueOnce(Response.json(snapshot('?code=private'))));
   await expect(callCore(endpoint, 'readBrain', [scope])).resolves.toEqual(literal);
   await expect(callCore(endpoint, 'readBrain', [scope])).rejects.toThrow('masked_brain');
+});
+
+it('checks Brain privacy before any write and distinguishes a concurrent masked result', async () => {
+  const base = { version: 1, scope: { kind: 'shared' }, revision: 1, digest: 'b'.repeat(64),
+    entries: [], tombstones: [] };
+  const commit = (markdown: string) => callCore(endpoint, 'commitBrain', [{
+    base, changes: [{ op: 'put', entry: { id: 'a', markdown } }],
+  }, 'id']);
+  const result = (markdown: string) => ({ conflicts: [], snapshot: { ...base, revision: 2,
+    entries: [{ id: 'a', markdown }] } });
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(result('Exit code=0')))
+    .mockResolvedValueOnce(Response.json(result('password=private')));
+  vi.stubGlobal('fetch', fetch);
+  await expect(commit('?code=0')).rejects.toThrow('masked_brain');
+  await expect(commit('Bearer private')).rejects.toThrow('masked_brain');
+  expect(fetch).not.toHaveBeenCalled();
+  await expect(commit('Exit code=0')).resolves.toEqual(result('Exit code=0'));
+  await expect(commit('clean')).rejects.toThrow('masked_result');
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it('keeps repository DTOs valid after masking without losing short names or routine IDs', async () => {
