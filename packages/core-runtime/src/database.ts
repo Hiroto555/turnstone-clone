@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -71,6 +71,7 @@ export function turnOrigin(runId: 'messages.run_id' | 'events.run_id' | 'runs.id
 }
 
 export class Ledger {
+  protected readonly generation: string;
   protected readonly db: DatabaseSync;
   protected readonly operations: OperationLedger;
   protected knownSecrets: () => readonly string[] = () => [];
@@ -81,7 +82,7 @@ export class Ledger {
   private stalledSince: number | undefined;
   private lastCheckpointed = 0;
 
-  constructor(path: string) {
+  constructor(path: string, private readonly mode: 'shared' | 'desktop' = 'shared') {
     this.db = new DatabaseSync(path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000');
@@ -98,12 +99,26 @@ export class Ledger {
       this.db.exec("CREATE INDEX IF NOT EXISTS recent_replies ON messages(thread_id) WHERE role='assistant'");
       this.db.exec(`CREATE INDEX IF NOT EXISTS start_run_receipts
         ON idempotency_keys(CAST(json_extract(response, '$.id') AS TEXT)) WHERE scope='startRun'`);
+      this.generation = randomUUID();
+      if (mode === 'desktop') {
+        // Publish before starting the worker. Never clear on close: an older fork can wake after us.
+        this.db.exec(`CREATE TABLE IF NOT EXISTS desktop_owner (
+          singleton INTEGER PRIMARY KEY CHECK (singleton=1), generation TEXT NOT NULL
+        ) STRICT`);
+        this.run(`INSERT INTO desktop_owner VALUES (1,?)
+          ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation`, this.generation);
+      }
       // DatabaseSync blocks the entire event loop, including other runs' heartbeats.
       this.db.exec('PRAGMA busy_timeout=5');
     } catch (error) {
       this.close();
       throw error;
     }
+  }
+
+  // Check inside the same BEGIN IMMEDIATE as the claim, not just when a sweep starts.
+  protected canClaim() {
+    return this.mode === 'shared' || !!this.get('SELECT 1 FROM desktop_owner WHERE generation=?', this.generation);
   }
 
   private schemaVersion() {

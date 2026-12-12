@@ -272,6 +272,86 @@ it('counts each dead generation once in a sliding five-minute window and enforce
   expect(store.claim('late')).toBeUndefined();
 });
 
+it('fences a suspended desktop before its first post-expiry sweep and between recovery and claim', () => {
+  let now = 1000;
+  class Desktop extends RuntimeStore {
+    protected override now() { return now; }
+  }
+  const dir = profile();
+  const path = join(dir, 'runtime.sqlite');
+  const old = new Desktop(path, undefined, 'desktop');
+  const { input, step } = seed(old);
+  old.startRun('parent', input);
+  const child = old.delegate(old.claim('worker')!, step);
+  const first = old.claim('worker')!;
+  expect(first).toMatchObject({ runId: child.id, attempt: 1 });
+  const current = new Desktop(path, undefined, 'desktop');
+  onTestFinished(() => current.close());
+  const db = database(dir);
+  const owner = () => db.prepare('SELECT generation FROM lease_processes WHERE run_id=?').get(child.id);
+  const original = owner();
+  expect(original).toBeDefined();
+  expect(() => old.check(first)).toThrow(StaleLease);
+  expect(() => old.heartbeat(first)).toThrow(StaleLease);
+  expect(() => old.complete(first, 'late')).toThrow(StaleLease);
+  expect(() => old.retry(first, 100)).toThrow(StaleLease);
+  const other = current.startRun('other', input);
+  expect(old.claim('worker')).toBeUndefined();
+  expect(current.complete(current.claim('worker')!, 'independent').id).toBe(other.id);
+  expect(current.reconcile().recovered).toBe(0);
+  expect(owner()).toEqual(original);
+
+  now = first.expiresAt;
+  expect(old.reconcile().recovered).toBe(0);
+  expect(current.reconcile().recovered).toBe(1);
+  expect(old.claim('worker', child.id)).toBeUndefined();
+  const next = current.claim('worker')!;
+  expect(next).toMatchObject({ runId: child.id, attempt: 2 });
+  expect(() => old.retry(next)).toThrow(StaleLease);
+  expect(owner()).not.toEqual(original);
+  expect(owner()).toEqual(db.prepare('SELECT generation FROM desktop_owner').get());
+  old.close();
+  current.complete(next, 'review');
+  expect(current.reconcile().consumed).toBe(1);
+  expect(current.claim('worker')).toMatchObject({ runId: child.parentRunId, attempt: 2 });
+  expect(db.prepare('SELECT * FROM crash_recoveries').all()).toEqual([]);
+});
+
+it('lets a retiring desktop release its own live lease without waiting for expiry', () => {
+  const path = join(profile(), 'runtime.sqlite');
+  const old = new RuntimeStore(path, undefined, 'desktop');
+  onTestFinished(() => old.close());
+  const run = old.startRun('release', seed(old).input);
+  const first = old.claim('worker')!;
+  const current = new RuntimeStore(path, undefined, 'desktop');
+  onTestFinished(() => current.close());
+  old.retry(first);
+  expect(old.claim('worker')).toBeUndefined();
+  expect(current.claim('worker')).toMatchObject({ runId: run.id, attempt: 2 });
+});
+
+it('prevents a retired desktop from claiming a scan or publishing a late scan result', () => {
+  const path = join(profile(), 'runtime.sqlite');
+  const old = new RuntimeStore(path, undefined, 'desktop');
+  onTestFinished(() => old.close());
+  const { threadId, child } = seed(old);
+  const watch = old.createRoutine('watch', {
+    threadId, childBotId: child.id, repository: 'owner/repo', intervalMs: 60_000, enabled: true,
+  });
+  const scan = old.routines.claim(old.routines.due(watch.nextRunAt)[0]!, watch.nextRunAt + watch.intervalMs);
+  if (!scan) throw new Error('claim failed');
+  const current = new RuntimeStore(path, undefined, 'desktop');
+  expect(old.routines.enqueue(scan, 1, 'late')).toBe(false);
+  old.routines.success(scan, scan.nextRunAt);
+  expect(current.listRoutines()[0]?.lastSuccessAt).toBeNull();
+  const due = current.routines.due(scan.nextRunAt)[0]!;
+  const next = scan.nextRunAt + scan.intervalMs;
+  expect(old.routines.claim(due, next)).toBe(false);
+  expect(current.routines.claim(due, next)).toMatchObject({ generation: scan.generation + 1 });
+  current.close();
+  expect(old.routines.claim(old.routines.due(next)[0]!, next + scan.intervalMs)).toBe(false);
+});
+
 it('fences every write by generation, owner and expiry, even on reuse of a worker ID', () => {
   const { store, second, db, root, step, threadId } = setup();
   const first = store.claim('worker')!;

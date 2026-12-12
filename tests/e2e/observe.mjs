@@ -6,11 +6,17 @@ import { URLSearchParams } from 'node:url';
 const core = resolve(import.meta.dirname, '../../apps/desktop/dist/core.mjs');
 const pids = [];
 const subscriptions = [];
+const requests = [];
 globalThis.observed = { pids, subscriptions };
+globalThis.coreRequests = requests;
 
 subscribe('child_process', ({ process: child }) => {
   child.once('spawn', () => {
-    if (child.spawnargs[1] === core) pids.push(child.pid);
+    if (child.spawnargs[1] !== core) return;
+    pids.push(child.pid);
+    child.on('message', ({ type, runId, attempt }) => {
+      if (type === 'approve' || type === 'model') requests.push({ type, runId, attempt, pid: child.pid });
+    });
   });
 });
 

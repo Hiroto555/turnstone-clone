@@ -156,7 +156,7 @@ process.on('message', async message => {
     runtime = startRuntime({
       dataDir, token, brain: createBrainStore(dataDir), approve,
       openStore(path, leaseMs) {
-        store = new RuntimeStore(path, leaseMs);
+        store = new RuntimeStore(path, leaseMs, 'desktop');
         return store;
       },
       delegate,
