@@ -48,15 +48,42 @@ export class Vault {
     const file = this.file(provider);
     const encrypted = this.storage.encryptString(value);
     if (!encrypted.length) throw new Error('Unavailable');
+    this.replace(file, encrypted);
+  }
+
+  private replace(file: string, data: Buffer) {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const temp = file + '.' + randomUUID();
     try {
-      writeFileSync(temp, encrypted, { mode: 0o600, flag: 'wx', flush: true });
+      writeFileSync(temp, data, { mode: 0o600, flag: 'wx', flush: true });
       renameSync(temp, file);
     } finally {
       rmSync(temp, { force: true });
     }
   }
+
+  private deadlineFile(connection: string) {
+    if (!/^[a-f0-9]{64}$/.test(connection)) throw new Error('Unavailable');
+    return join(this.directory, 'github-' + connection + '.deadline');
+  }
+
+  // Main is the single profile writer. Neither the token nor its identifier crosses IPC.
+  readonly githubCooldown = {
+    read: (connection: string): number => {
+      try {
+        const value = readFileSync(this.deadlineFile(connection), 'utf8');
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('Unavailable');
+        return Number(value);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw error;
+      }
+    },
+    extend: (connection: string, until: number) => {
+      if (!Number.isSafeInteger(until) || until < 0) throw new Error('Unavailable');
+      if (until > this.githubCooldown.read(connection)) this.replace(this.deadlineFile(connection), Buffer.from(String(until)));
+    },
+  };
 
   remove(provider: Key) {
     rmSync(this.file(provider), { force: true });
@@ -75,7 +102,7 @@ interface Adapters {
   CodexProvider: new (config: {
     codexHome: string; openExternal: (url: string) => Promise<void>;
   }) => Codex;
-  GitHubPullRequestReader: new (config: { token(): Promise<string | null> }) => GitHubReader;
+  GitHubPullRequestReader: new (config: { token(): Promise<string | null>; cooldown: Vault['githubCooldown'] }) => GitHubReader;
 }
 interface Native {
   confirm(provider: Key): Promise<boolean>;
@@ -196,7 +223,9 @@ export class Auth {
 
   private async reader() {
     const { GitHubPullRequestReader } = await this.load();
-    return this.github ??= new GitHubPullRequestReader({ token: async () => this.vault.read('github') });
+    return this.github ??= new GitHubPullRequestReader({
+      token: async () => this.vault.read('github'), cooldown: this.vault.githubCooldown,
+    });
   }
 
   async getPullRequest(repository: string, number: number, signal: AbortSignal) {

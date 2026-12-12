@@ -1,14 +1,22 @@
 import {
   MAX_RETRY_AFTER_MS, PullRequestSchema, RoutineScanSchema, TimestampSchema,
-  type GitHubReader, type PullRequest, type RoutineScan, type RoutineScheduler,
+  type PullRequest, type RoutineScan, type RoutineScheduler,
 } from '@turnstone/shared';
+import { GitHubCooldownError, type GitHubCooldown } from './github.js';
 import { invalid, ProviderError } from './stream.js';
+
+interface RoutineReader {
+  canRead?(repository: string): boolean;
+  listOpen(repository: string, signal: AbortSignal, cooldown?: GitHubCooldown): AsyncIterable<PullRequest>;
+  get(repository: string, number: number, signal: AbortSignal, cooldown?: GitHubCooldown): Promise<PullRequest>;
+}
 
 /** Synchronous Core transactions. claim checks enabled, generation and nextRunAt.
  * Only the returned generation may write scan results. enqueue atomically
  * inserts (routine_id, pr_number), the isolated parent run and event or returns
  * false for a duplicate. Never append regular thread history to that run. */
 export interface RoutineStore {
+  githubCooldown?: GitHubCooldown;
   due(now: number): RoutineScan[];
   claim(routine: RoutineScan, nextRunAt: number): RoutineScan | false;
   has?(routine: RoutineScan, prNumber: number): boolean;
@@ -28,7 +36,7 @@ function prompt(pr: PullRequest) {
 
 export class PullRequestScheduler implements RoutineScheduler {
   private readonly active = new Set<string>();
-  constructor(private readonly reader: GitHubReader & { canRead?(repository: string): boolean },
+  constructor(private readonly reader: RoutineReader,
     private readonly store: RoutineStore, private readonly clock = () => performance.now()) {}
 
   async tick(now: number, signal: AbortSignal) {
@@ -46,11 +54,12 @@ export class PullRequestScheduler implements RoutineScheduler {
       if (!routine) continue;
       this.active.add(routine.id);
       try {
-        for await (const pr of this.reader.listOpen(routine.repository, signal)) {
+        for await (const pr of this.reader.listOpen(routine.repository, signal, this.store.githubCooldown)) {
           signal.throwIfAborted();
           if (pr.repository !== routine.repository || !PullRequestSchema.safeParse(pr).success) invalid();
           if (this.store.has?.(routine, pr.number)) continue;
-          const detail = this.store.has ? await this.reader.get(routine.repository, pr.number, signal) : pr;
+          const detail = this.store.has
+            ? await this.reader.get(routine.repository, pr.number, signal, this.store.githubCooldown) : pr;
           signal.throwIfAborted();
           if (detail.repository !== routine.repository || detail.number !== pr.number ||
             !PullRequestSchema.safeParse(detail).success) invalid();
@@ -64,7 +73,7 @@ export class PullRequestScheduler implements RoutineScheduler {
         if (error.code === 'rate_limit') {
           const elapsed = Math.ceil(this.clock() - started);
           const wait = Math.min(MAX_RETRY_AFTER_MS, error.retryAfterMs ?? 60_000);
-          const retryAt = Math.max(next, now + elapsed + wait);
+          const retryAt = error instanceof GitHubCooldownError ? error.blockedUntil : Math.max(next, now + elapsed + wait);
           this.store.defer(routine, TimestampSchema.parse(retryAt));
         }
         failure ??= error;

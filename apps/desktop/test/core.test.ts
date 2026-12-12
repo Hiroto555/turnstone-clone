@@ -140,7 +140,7 @@ it('reads the vault only for a matching turn and keeps the marker out of request
   expect(replies).toContainEqual(expect.objectContaining({ value: { type: 'done', text: '[非表示]' } }));
 });
 
-it('connects file Brain, per-attempt consent and scheduled child delivery through a real fork', async () => {
+async function buildCore() {
   const directory = mkdtempSync(join(import.meta.dirname, '.fork-'));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   // CI runs tests before building the sibling packages.
@@ -155,6 +155,11 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
     build: { ssr: join(root, 'src/core.mjs'), outDir: directory, emptyOutDir: false,
       rolldownOptions: { output: { entryFileNames: 'core.mjs' } } },
   });
+  return directory;
+}
+
+it('connects file Brain, per-attempt consent and scheduled child delivery through a real fork', async () => {
+  const directory = await buildCore();
   const child = fork(join(directory, 'core.mjs'), [], { execArgv: [], silent: true });
   const exit = once(child, 'exit');
   onTestFinished(async () => {
@@ -256,4 +261,96 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   child.send({ type: 'stop' });
   expect(await exit).toEqual([0, null]);
   dispose();
+}, 20_000);
+
+it('shares the Main deadline across a real Core restart, another routine and manual reads', async () => {
+  const directory = await buildCore();
+  const start = Date.now();
+  let now = start;
+  const calls: string[] = [];
+  const pr = {
+    number: 42, state: 'open', title: 'Synthetic', body: 'private', user: { login: 'test' },
+    created_at: new Date(start).toISOString(), updated_at: new Date(start).toISOString(),
+  };
+  class Reader extends GitHubPullRequestReader {
+    constructor(options: ConstructorParameters<typeof GitHubPullRequestReader>[0]) {
+      super({ ...options, now: () => now, async fetch(url, init) {
+        const path = new URL(url).pathname;
+        calls.push(init.method + ' ' + path);
+        if (calls.length === 2) return new Response(null, { status: 429, headers: { 'retry-after': '120' } });
+        return Response.json(path.endsWith('/42') ? pr : [pr]);
+      } });
+    }
+  }
+  async function launch() {
+    const vault = new Vault(join(directory, 'vault'), {} as never);
+    vi.spyOn(vault, 'read').mockReturnValue('synthetic-connection');
+    const auth = new Auth(vault, directory, {
+      confirm: vi.fn(), readText: vi.fn(), clear: vi.fn(), openExternal: vi.fn(),
+    }, async () => ({ GitHubPullRequestReader: Reader, CodexProvider }));
+    const child = fork(join(directory, 'core.mjs'), [], { execArgv: [], silent: true });
+    const exit = once(child, 'exit');
+    const dispose = serve(child, {
+      approve: vi.fn(), stream: vi.fn(), listOpen: auth.listOpen.bind(auth), get: auth.getPullRequest.bind(auth),
+    });
+    onTestFinished(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exit;
+      dispose();
+    });
+    const token = randomBytes(32).toString('hex');
+    child.send({ type: 'start', token, dataDir: directory });
+    const [ready] = await Promise.race([once(child, 'message'), exit]);
+    expect(ready).toMatchObject({ type: 'ready' });
+    const endpoint = { token, port: ready.port };
+    return {
+      auth, endpoint,
+      async stop() {
+        child.send({ type: 'stop' });
+        expect(await exit).toEqual([0, null]);
+        dispose();
+        await auth.dispose();
+      },
+    };
+  }
+  const first = await launch();
+  const bot = { provider: 'mock', name: 'Parent', model: 'test', instructions: '' };
+  const parent = await callCore(first.endpoint, 'createBot', [bot, 'parent']);
+  const sub = await callCore(first.endpoint, 'createBot', [{ ...bot, name: 'Child' }, 'child']);
+  const thread = await callCore(first.endpoint, 'createThread', [{ botId: parent.id }, 'thread']);
+  const watch = { threadId: thread.id, childBotId: sub.id, enabled: true, intervalMs: 60_000 };
+  const routine = await callCore(first.endpoint, 'createRoutine', [{ ...watch, repository: 'a/first' }, 'watch']);
+  await vi.waitFor(async () => {
+    const [row] = await callCore(first.endpoint, 'listRoutines', [{}]);
+    expect(row?.nextRunAt).toBeGreaterThanOrEqual(start + 120_000);
+  }, { timeout: 5000 });
+  expect(calls).toEqual(['GET /repos/a/first/pulls', 'GET /repos/a/first/pulls/42']);
+  await callCore(first.endpoint, 'setRoutineEnabled', [{ routineId: routine.id, enabled: false }, 'off']);
+  await first.stop();
+
+  now = start + 119_999;
+  const second = await launch();
+  const { endpoint } = second;
+  await callCore(endpoint, 'setRoutineEnabled', [{ routineId: routine.id, enabled: true }, 'on']);
+  const sibling = await callCore(endpoint, 'createRoutine', [{ ...watch, repository: 'a/other' }, 'other']);
+  await vi.waitFor(async () => {
+    const rows = await callCore(endpoint, 'listRoutines', [{}]);
+    expect(rows.map(row => row.nextRunAt)).toEqual([start + 120_000, start + 120_000]);
+    expect(rows.map(row => row.lastSuccessAt)).toEqual([null, null]);
+  }, { timeout: 5000 });
+  const blocked = { code: 'rate_limit', retryAfterMs: 1 };
+  await expect(second.auth.listPullRequests('a/preview')).rejects.toMatchObject(blocked);
+  await expect(second.auth.getPullRequest('a/preview', 42, AbortSignal.timeout(1000))).rejects.toMatchObject(blocked);
+  expect(calls).toHaveLength(2);
+  expect((await callCore(endpoint, 'getThread', [{ threadId: thread.id }])).runs).toHaveLength(0);
+
+  now++;
+  await callCore(endpoint, 'setRoutineEnabled', [{ routineId: sibling.id, enabled: false }, 'pause']);
+  await callCore(endpoint, 'setRoutineEnabled', [{ routineId: sibling.id, enabled: true }, 'resume']);
+  await vi.waitFor(async () => {
+    const rows = await callCore(endpoint, 'listRoutines', [{}]);
+    expect(rows.find(row => row.id === sibling.id)?.lastSuccessAt).toEqual(expect.any(Number));
+  }, { timeout: 5000 });
+  expect(calls.slice(2)).toEqual(['GET /repos/a/other/pulls', 'GET /repos/a/other/pulls/42']);
+  await second.stop();
 }, 20_000);

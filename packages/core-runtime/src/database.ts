@@ -103,8 +103,8 @@ export class Ledger {
   private migrate(initialVersion: number) {
     const hasRecovery = () => this.get(`SELECT count(*) n FROM sqlite_schema WHERE type='table'
       AND name IN ('lease_processes','crash_recoveries')`)!.n === 2;
-    if (initialVersion === 2 && hasRecovery() &&
-      this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='routine_scans'")) return;
+    if (initialVersion === 2 && hasRecovery() && this.get(`SELECT count(*) n FROM sqlite_schema
+      WHERE type='table' AND name IN ('routine_scans','github_cooldowns','legacy_routine_deadlines')`)!.n === 3) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const version = this.schemaVersion();
@@ -131,6 +131,18 @@ export class Ledger {
         generation INTEGER NOT NULL CHECK (generation BETWEEN 1 AND 9007199254740991),
         active INTEGER NOT NULL CHECK (active IN (0,1))
       ) STRICT`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS github_cooldowns (
+        connection TEXT PRIMARY KEY,
+        blocked_until INTEGER NOT NULL CHECK (blocked_until BETWEEN 0 AND 9007199254740991)
+      ) STRICT`);
+      // Old schedules don't distinguish normal cadence, clock corrections and Retry-After.
+      if (!this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='legacy_routine_deadlines'")) {
+        this.db.exec(`CREATE TABLE legacy_routine_deadlines (
+          routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+          not_before INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO legacy_routine_deadlines SELECT id,next_run_at FROM routines`);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');

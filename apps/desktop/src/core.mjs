@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderEventSchema, PullRequestSchema } from '@turnstone/shared';
 import { RuntimeStore, startRuntime } from '../../../packages/core-runtime/dist/index.js';
 import { createBrainStore } from '../../../packages/brain/dist/index.js';
-import { ProviderError, PullRequestScheduler } from '../../../packages/providers/dist/index.js';
+import { GitHubCooldownError, ProviderError, PullRequestScheduler } from '../../../packages/providers/dist/index.js';
 import { demoBots, demoPrompt } from './parallelDemo.js';
 
 const replies = new EventEmitter();
@@ -21,6 +21,9 @@ async function* request(operation, signal) {
       if (response.type === 'end') return;
       if (operation.type === 'pulls' && response.type === 'rate_limit' &&
           Number.isSafeInteger(response.retryAfterMs) && response.retryAfterMs >= 0) {
+        if (Number.isSafeInteger(response.blockedUntil) && response.blockedUntil > 0) {
+          throw new GitHubCooldownError(response.retryAfterMs, response.blockedUntil);
+        }
         throw new ProviderError('rate_limit', response.retryAfterMs);
       }
       if (response.type !== 'value') throw new Error('operation_failed');
