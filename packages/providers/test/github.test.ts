@@ -55,8 +55,9 @@ it('fails a routine instead of recording success if the boundary keeps moving', 
   const success = vi.fn();
   const scheduler = new PullRequestScheduler(new GitHubPullRequestReader({ fetch }), {
     due: () => [{ id: 'job', threadId: 'thread', childBotId: 'bot', repository, enabled: true,
-      nextRunAt: 0, lastSuccessAt: null, intervalMs: 60_000 }],
-    claim: () => true, enqueue: () => true, success, defer: vi.fn(),
+      nextRunAt: 0, lastSuccessAt: null, intervalMs: 60_000, generation: 0 }],
+    claim: (routine, nextRunAt) => ({ ...routine, nextRunAt, generation: routine.generation + 1 }),
+    enqueue: () => true, success, defer: vi.fn(),
   });
   await expect(scheduler.tick(0, signal)).rejects.toMatchObject({ code: 'invalid_response' });
   expect(success).not.toHaveBeenCalled();
