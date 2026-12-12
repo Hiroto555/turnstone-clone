@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { operationId, type McpRegistration, type OperationLookup } from '@turnstone/shared/operation-ledger';
 import {
   DelegationInputSchema, GenerationDelegationSchema, IdSchema, LeaseSchema, MAX_FANOUT,
@@ -32,12 +31,11 @@ export class StaleLease extends RuntimeError {
 
 export class RuntimeStore extends Services {
   readonly leaseMs: number;
-  private readonly generation = randomUUID();
 
-  constructor(path: string, leaseMs = 30_000) {
+  constructor(path: string, leaseMs = 30_000, desktop?: { mainPid: number }) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 3 || leaseMs > 2_147_483_647)
       throw new RangeError('invalid_lease');
-    super(path);
+    super(path, desktop);
     this.leaseMs = leaseMs;
   }
 
@@ -109,6 +107,7 @@ export class RuntimeStore extends Services {
 
   claim(owner: string, runId?: string): Lease | undefined {
     return this.transaction(now => {
+      if (!this.canClaim()) return;
       const row = this.get(`SELECT id, (SELECT count(*)>=2 OR coalesce(max(shared_exit),0)=1
         FROM crash_recoveries c WHERE c.run_id=r.id AND c.recovered_at>? AND c.recovered_at<=?) isolated
         FROM runs r WHERE status='queued' AND available_at<=?
@@ -139,7 +138,11 @@ export class RuntimeStore extends Services {
     });
   }
 
-  private owned(lease: Lease, now: number) {
+  private owned(lease: Lease, now: number, draining = false) {
+    // During shutdown still record streaming evidence or release our own unexpired attempt.
+    if (!this.canClaim() && !(draining && this.get(
+      'SELECT 1 FROM lease_processes WHERE run_id=? AND generation=?', lease.runId, this.generation,
+    ))) throw new StaleLease();
     if (!this.get(`SELECT 1 FROM leases l JOIN runs r ON r.id=l.run_id AND r.attempt=l.attempt
       WHERE l.run_id=? AND l.owner=? AND l.attempt=? AND l.expires_at>? AND r.status='running'`,
       lease.runId, lease.owner, lease.attempt, now)) throw new StaleLease();
@@ -161,7 +164,7 @@ export class RuntimeStore extends Services {
 
   delta(lease: Lease, text: string) {
     this.transaction(now => {
-      const run = this.owned(lease, now);
+      const run = this.owned(lease, now, true);
       this.append(run.threadId, run.id, now, { type: 'run.delta', attempt: run.attempt, text: mask(text) });
     });
   }
@@ -172,7 +175,7 @@ export class RuntimeStore extends Services {
 
   fail(lease: Lease, code: string) {
     return this.transaction(now => {
-      const run = this.owned(lease, now);
+      const run = this.owned(lease, now, code === 'cancelled');
       // Transport cleanup may outlive the deadline after the receipt has committed.
       if ((code === 'timeout' || code === 'delivery_failed') &&
           this.operations.get(operationId(run.id, 'write'))?.state === 'confirmed')
@@ -183,8 +186,10 @@ export class RuntimeStore extends Services {
 
   retry(lease: Lease, delayMs = 0) {
     if (!Number.isSafeInteger(delayMs) || delayMs < 0) throw new RuntimeError('invalid_request');
-    return this.transaction(now =>
-      this.transition(this.owned(lease, now), 'queued', now, null, null, now + Math.min(delayMs, MAX_RETRY_AFTER_MS)));
+    return this.transaction(now => {
+      const run = this.owned(lease, now, delayMs === 0);
+      return this.transition(run, 'queued', now, null, null, now + Math.min(delayMs, MAX_RETRY_AFTER_MS));
+    });
   }
 
   children(parentId: string, generation?: number) {
@@ -314,6 +319,7 @@ export class RuntimeStore extends Services {
   // The unresolved edge plus terminal child is the durable, unconsumed notification.
   reconcile() {
     return this.transaction(now => {
+      if (!this.canClaim()) return { recovered: 0, consumed: 0 };
       let recovered = 0;
       // A dead Core can leave a still-unexpired lease. A second live Core is not a crash.
       const writers = this.db.prepare(`SELECT r.id, l.expires_at, p.pid FROM runs r

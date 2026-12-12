@@ -156,7 +156,8 @@ process.on('message', async message => {
     runtime = startRuntime({
       dataDir, token, brain: createBrainStore(dataDir), approve,
       openStore(path, leaseMs) {
-        store = new RuntimeStore(path, leaseMs);
+        const mainPid = Number(process.env.TURNSTONE_MAIN_PID ?? process.ppid);
+        store = new RuntimeStore(path, leaseMs, { mainPid });
         return store;
       },
       delegate,

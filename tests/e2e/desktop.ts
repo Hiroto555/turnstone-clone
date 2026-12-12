@@ -8,6 +8,17 @@ import { _electron, expect, test as base, type ElectronApplication, type Page } 
 const desktop = resolve(import.meta.dirname, '../../apps/desktop');
 const executablePath: string = createRequire(join(desktop, 'package.json'))('electron');
 
+export function launch(profile: string) {
+  return _electron.launch({
+    executablePath, chromiumSandbox: true,
+    args: ['--user-data-dir=' + profile, '-r', join(import.meta.dirname, 'observe.mjs'), desktop],
+    env: {
+      ...process.env, HOME: profile, PATH: join(profile, 'bin') + delimiter + process.env.PATH,
+      XAUTHORITY: process.env.XAUTHORITY ?? join(homedir(), '.Xauthority'),
+    },
+  });
+}
+
 export const test = base.extend<{ profile: string; app: ElectronApplication }>({
   profile: async ({}, use) => { // eslint-disable-line no-empty-pattern -- Playwright requires destructuring
     const profile = await realpath(await mkdtemp(join(tmpdir(), 'turnstone-e2e-')));
@@ -20,14 +31,7 @@ export const test = base.extend<{ profile: string; app: ElectronApplication }>({
     }
   },
   app: async ({ profile }, use) => {
-    const app = await _electron.launch({
-      executablePath, chromiumSandbox: true,
-      args: ['--user-data-dir=' + profile, '-r', join(import.meta.dirname, 'observe.mjs'), desktop],
-      env: {
-        ...process.env, HOME: profile, PATH: join(profile, 'bin') + delimiter + process.env.PATH,
-        XAUTHORITY: process.env.XAUTHORITY ?? join(homedir(), '.Xauthority'),
-      },
-    });
+    const app = await launch(profile);
     try {
       expect(await app.evaluate(({ app }) => app.getPath('userData'))).toBe(profile);
       await use(app);
