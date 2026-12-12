@@ -217,6 +217,24 @@ it('handles missing CLI without an uncaught process error', async () => {
   const { options } = await fixture();
   const driver = new CodexProvider({ ...options, executable: join(options.codexHome, 'missing') });
   expect(await driver.status()).toEqual({ provider: 'chatgpt', status: 'unavailable' });
+  expect((await new CodexProvider(options).status()).status).toBe('ready');
+});
+
+it('does not take over a profile on an inconclusive owner probe', async () => {
+  const { options, provider, capture } = await fixture();
+  expect((await provider.status()).status).toBe('ready');
+  const pid = Number(await readFile(join(options.codexHome, 'pid'), 'utf8'));
+  const probe = vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+    throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+  });
+  try {
+    expect((await new CodexProvider(options).status()).status).toBe('unavailable');
+    expect(probe.mock.calls).toEqual([[process.platform === 'win32' ? pid : -pid, 0]]);
+    expect((await capture()).match(/"initialize"/g)).toHaveLength(1);
+  } finally {
+    probe.mockRestore();
+  }
+  expect((await provider.status()).status).toBe('ready');
 });
 
 const fakeServer = String.raw`#!/usr/bin/env node

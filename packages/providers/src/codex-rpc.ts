@@ -1,6 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { launchInProfile } from './codex-profile.js';
 import { reap } from './process-group.js';
 import { MAX_RETRY_AFTER_MS } from '@turnstone/shared';
 import { lines, MAX_FRAME_BYTES, parseJson } from './http.js';
@@ -42,9 +43,7 @@ function launch(home: string, executable: string) {
     'features.multi_agent=false', 'features.plugins=false', 'features.hooks=false',
     'features.memories=false', 'features.image_generation=false', 'mcp_servers={}',
   ];
-  return spawn(executable, ['app-server', ...config.flatMap(option => ['-c', option])], {
-    cwd: home, env, detached: process.platform !== 'win32', windowsHide: true,
-  });
+  return launchInProfile(home, executable, ['app-server', ...config.flatMap(option => ['-c', option])], env);
 }
 
 type Json = Record<string, unknown>;
