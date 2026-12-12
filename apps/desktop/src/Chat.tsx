@@ -35,10 +35,10 @@ export function Tree({ thread, bots, cancel }: {
   </aside>;
 }
 
-export function Chat({ api, thread, bot, bots }: {
+export function Chat({ api, thread, bot, bots, draft, setDraft }: {
   api: WorkspaceBridge; thread: Conversation; bot: Bot; bots: Bot[];
+  draft: string; setDraft(text: string): void;
 }) {
-  const [draft, setDraft] = useState('');
   const [review, setReview] = useState(false);
   const [error, setError] = useState(false);
   const log = useRef<HTMLDivElement>(null);
@@ -68,7 +68,7 @@ export function Chat({ api, thread, bot, bots }: {
       </div>
       {error && <p role="alert">停止できませんでした。実行状態を確認してください。</p>}
       <form className="compose" onSubmit={e => { e.preventDefault(); if (draft.trim()) setReview(true); }}>
-        <textarea aria-label="メッセージ" data-dirty={!!draft} placeholder={bot.name + ' にメッセージを送る…'}
+        <textarea aria-label="メッセージ" placeholder={bot.name + ' にメッセージを送る…'}
           maxLength={65536} value={draft} rows={3} onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
             if (!e.nativeEvent.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {

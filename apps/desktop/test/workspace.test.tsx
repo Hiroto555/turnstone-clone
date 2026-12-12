@@ -36,7 +36,7 @@ it('resumes with gaps, isolates thread and attempt, replaces the preview with on
   state = updateThread(state, { ...delta, id: 9, attempt: 2, text: 'live preview' });
   state = updateThread(state, { ...delta, id: 10 });
   expect(state.cursor).toBe(10);
-  const chat = () => render(<Chat api={api} thread={state} bot={parent} bots={bots}/>);
+  const chat = () => render(<Chat api={api} thread={state} bot={parent} bots={bots} draft="" setDraft={vi.fn()}/>);
   expect(chat()).toContain('live preview');
   expect(chat()).not.toContain('old text');
   state = updateThread(updateThread(state, final), { ...final, id: 19 });
