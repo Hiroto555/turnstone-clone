@@ -117,7 +117,8 @@ export class Ledger {
   private migrate(initialVersion: number) {
     const hasRecovery = () => this.get(`SELECT count(*) n FROM sqlite_schema WHERE type='table'
       AND name IN ('lease_processes','crash_recoveries')`)!.n === 2;
-    if (initialVersion === 2 && hasRecovery()) return;
+    if (initialVersion === 2 && hasRecovery() &&
+      this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='routine_scans'")) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const version = this.schemaVersion();
@@ -138,6 +139,12 @@ export class Ledger {
           LIMIT 1`)) throw new Error('invalid_delegations');
         this.db.exec('PRAGMA user_version=2');
       }
+      // Missing rows represent generation zero, including routines from existing profiles.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS routine_scans (
+        routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL CHECK (generation BETWEEN 1 AND 9007199254740991),
+        active INTEGER NOT NULL CHECK (active IN (0,1))
+      ) STRICT`);
       this.db.exec('COMMIT');
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');

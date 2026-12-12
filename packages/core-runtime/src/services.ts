@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   BrainResultSchema, BrainSnapshotSchema, RoutineSchema, TimestampSchema, http,
-  type ApiInput, type BrainScope, type BrainSnapshot, type BrainStore, type Routine, type Run,
+  type ApiInput, type BrainScope, type BrainSnapshot, type BrainStore, type RoutineScan, type Run,
 } from '@turnstone/shared';
 import { Catalog } from './catalog.js';
 import { RuntimeError, hash, mask } from './database.js';
@@ -10,6 +10,9 @@ export interface DurableBrain extends BrainStore {
   commit(input: ApiInput<'commitBrain'>, key?: string): ReturnType<BrainStore['commit']>;
   acknowledge?(scope: BrainScope, key: string): Promise<void>;
 }
+
+const scans = `SELECT r.*, coalesce(s.generation,0) AS generation, s.active
+  FROM routines r LEFT JOIN routine_scans s ON s.routine_id=r.id`;
 
 function routine(row: Record<string, unknown>) {
   return RoutineSchema.parse({
@@ -50,8 +53,9 @@ export class Services extends Catalog {
   setRoutineEnabled(key: string, input: ApiInput<'setRoutineEnabled'>) {
     const value = http.setRoutineEnabled.input.parse(input);
     return this.once('setRoutineEnabled', key, hash(value), RoutineSchema, now => {
-      this.run(`UPDATE routines SET enabled=?,next_run_at=? WHERE id=? AND enabled<>?`,
+      const changed = this.run(`UPDATE routines SET enabled=?,next_run_at=? WHERE id=? AND enabled<>?`,
         Number(value.enabled), now, value.routineId, Number(value.enabled));
+      if (changed.changes) this.advanceScan(value.routineId, false);
       return this.routine(value.routineId);
     });
   }
@@ -62,23 +66,47 @@ export class Services extends Catalog {
     if (row) return { childBotId: String(row.child_bot_id), prompt: run.prompt, stepKey: 'review' };
   }
 
+  private advanceScan(id: string, active: boolean) {
+    const row = this.get(`INSERT INTO routine_scans (routine_id,generation,active) VALUES (?,1,?)
+      ON CONFLICT(routine_id) DO UPDATE SET generation=generation+1, active=excluded.active
+      RETURNING generation`, id, Number(active));
+    return Number(row!.generation);
+  }
+
+  // Read under the same writer lock as the effect: a toggle can reuse next_run_at.
+  private matchingScan(r: RoutineScan, requireActive: boolean) {
+    const row = this.get(scans + ' WHERE r.id=? AND r.enabled=1', r.id);
+    if (!row || row.generation !== r.generation || row.next_run_at !== r.nextRunAt ||
+      row.repository !== r.repository || (requireActive && row.active !== 1)) return;
+    return routine(row);
+  }
+
+  private finishScan(r: RoutineScan, column: 'last_success_at' | 'next_run_at', time: number) {
+    this.transaction(() => {
+      if (!this.matchingScan(r, true)) return;
+      this.run(`UPDATE routines SET ${column}=? WHERE id=?`, TimestampSchema.parse(time), r.id);
+      this.run('UPDATE routine_scans SET active=0 WHERE routine_id=?', r.id);
+    });
+  }
+
   readonly routines = {
-    due: (now: number) => this.db.prepare(
-      'SELECT * FROM routines WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,rowid',
-    ).all(now).map(routine),
+    due: (now: number): RoutineScan[] => this.db.prepare(scans +
+      ' WHERE r.enabled=1 AND r.next_run_at<=? ORDER BY r.next_run_at,r.rowid',
+    ).all(now).map(row => ({ ...routine(row), generation: Number(row.generation) })),
 
-    claim: (r: Routine, next: number) => next > r.nextRunAt && this.run(
-      'UPDATE routines SET next_run_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
-      TimestampSchema.parse(next), r.id, r.nextRunAt,
-    ).changes === 1,
+    claim: (r: RoutineScan, next: number): RoutineScan | false => this.transaction(() => {
+      const current = this.matchingScan(r, false);
+      if (!current || next <= current.nextRunAt) return false;
+      this.run('UPDATE routines SET next_run_at=? WHERE id=?', TimestampSchema.parse(next), r.id);
+      return { ...current, nextRunAt: next, generation: this.advanceScan(r.id, true) };
+    }),
 
-    has: (r: Routine, pr: number): boolean =>
+    has: (r: RoutineScan, pr: number): boolean =>
       !!this.get('SELECT 1 FROM routine_items WHERE routine_id=? AND pr_number=?', r.id, pr),
 
-    enqueue: (r: Routine, pr: number, prompt: string) => this.transaction(now => {
-      const current = this.routine(r.id);
-      if (!current.enabled || current.nextRunAt !== r.nextRunAt || current.repository !== r.repository ||
-        this.routines.has(r, pr)) return false;
+    enqueue: (r: RoutineScan, pr: number, prompt: string) => this.transaction(now => {
+      const current = this.matchingScan(r, true);
+      if (!current || this.routines.has(r, pr)) return false;
       const { threadId } = current;
       const input = http.startRun.input.parse({ threadId, prompt });
       const run = this.enqueue(threadId, this.thread(threadId).botId, { origin: 'routine' }, input.prompt, now);
@@ -86,15 +114,8 @@ export class Services extends Catalog {
       return true;
     }),
 
-    success: (r: Routine, now: number) => {
-      this.run('UPDATE routines SET last_success_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
-        TimestampSchema.parse(now), r.id, r.nextRunAt);
-    },
-
-    defer: (r: Routine, retryAt: number) => {
-      this.run('UPDATE routines SET next_run_at=? WHERE id=? AND enabled=1 AND next_run_at=?',
-        TimestampSchema.parse(retryAt), r.id, r.nextRunAt);
-    },
+    success: (r: RoutineScan, now: number) => this.finishScan(r, 'last_success_at', now),
+    defer: (r: RoutineScan, retryAt: number) => this.finishScan(r, 'next_run_at', retryAt),
   };
 
   private remember(snapshot: BrainSnapshot, now: number) {
