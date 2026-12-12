@@ -66,6 +66,32 @@ it('rejects stale due rows and late results even when both scans have identical 
   expect(reopened.listRoutines()).toEqual([{ ...saved, nextRunAt: 180_000, lastSuccessAt: 120_000 }]);
 });
 
+it('never shortens an ambiguous pre-upgrade deadline when toggling, including after a clock rollback', () => {
+  const dir = profile();
+  const path = join(dir, 'runtime.sqlite');
+  let now = 86_400_000;
+  class Store extends RuntimeStore {
+    protected override now() { return now; }
+  }
+  const old = new Store(path);
+  const { threadId, child } = seed(old);
+  const input = { threadId, childBotId: child.id, repository: 'org/repo', enabled: true, intervalMs: 60_000 };
+  const saved = old.createRoutine('old', input);
+  old.close();
+  database(dir).exec('DROP TABLE github_cooldowns; DROP TABLE legacy_routine_deadlines');
+  now = 0;
+  const upgrade = new Store(path);
+  expect(upgrade.listRoutines()).toEqual([saved]);
+  upgrade.setRoutineEnabled('stop', { routineId: saved.id, enabled: false });
+  upgrade.close();
+  const reopened = new Store(path);
+  onTestFinished(() => reopened.close());
+  expect(reopened.setRoutineEnabled('resume', { routineId: saved.id, enabled: true })).toEqual(saved);
+  expect(reopened.routines.due(86_399_999)).toEqual([]);
+  expect(reopened.routines.due(86_400_000)).toMatchObject([{ id: saved.id }]);
+  expect(reopened.createRoutine('new', input).nextRunAt).toBe(0);
+});
+
 it('stops sizing old messages once the history window is full', () => {
   let measured = 0;
   class MeteredStore extends RuntimeStore {

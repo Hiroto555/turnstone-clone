@@ -124,8 +124,12 @@ export function serve(child: ChildProcess, broker: Broker, secrets: readonly str
       .then(() => send({ type: 'end' }), (error: unknown) => {
         if (data.type === 'pulls' && error instanceof Error && 'code' in error && error.code === 'rate_limit') {
           const delay = 'retryAfterMs' in error ? error.retryAfterMs : undefined;
-          return send({ type: 'rate_limit', retryAfterMs:
-            typeof delay === 'number' && Number.isSafeInteger(delay) && delay >= 0 ? delay : 60_000 });
+          const until = 'blockedUntil' in error ? error.blockedUntil : undefined;
+          return send({
+            type: 'rate_limit',
+            blockedUntil: typeof until === 'number' && Number.isSafeInteger(until) && until > 0 ? until : undefined,
+            retryAfterMs: typeof delay === 'number' && Number.isSafeInteger(delay) && delay >= 0 ? delay : 60_000,
+          });
         }
         return send({ type: 'failed' });
       })
