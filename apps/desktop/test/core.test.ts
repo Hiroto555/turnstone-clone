@@ -263,6 +263,55 @@ it('connects file Brain, per-attempt consent and scheduled child delivery throug
   dispose();
 }, 20_000);
 
+it('passes only a missing detail across the private channel and keeps the scan incomplete', async () => {
+  const directory = await buildCore();
+  const child = fork(join(directory, 'core.mjs'), [], { execArgv: [], silent: true });
+  const exit = once(child, 'exit');
+  const pr = {
+    state: 'open', title: 'Synthetic', body: null, user: { login: 'test' },
+    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
+  };
+  const reader = new GitHubPullRequestReader({
+    async fetch(url) {
+      const { pathname } = new URL(url);
+      if (pathname.endsWith('/1')) return new Response('private detail error', { status: 404 });
+      if (pathname.endsWith('/2')) return Response.json({ ...pr, number: 2 });
+      return Response.json([{ ...pr, number: 1 }, { ...pr, number: 2 }]);
+    },
+  });
+  const dispose = serve(child, {
+    approve: vi.fn(), stream: vi.fn(), listOpen: reader.listOpen.bind(reader), get: reader.get.bind(reader),
+  });
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exit;
+    dispose();
+  });
+  const token = randomBytes(32).toString('hex');
+  child.send({ type: 'start', token, dataDir: directory });
+  const [ready] = await Promise.race([once(child, 'message'), exit]);
+  expect(ready).toMatchObject({ type: 'ready' });
+  const endpoint = { token, port: ready.port };
+  const bot = { provider: 'mock', name: 'Parent', model: 'test', instructions: '' };
+  const parent = await callCore(endpoint, 'createBot', [bot, 'parent']);
+  const sub = await callCore(endpoint, 'createBot', [{ ...bot, name: 'Child' }, 'child']);
+  const thread = await callCore(endpoint, 'createThread', [{ botId: parent.id }, 'thread']);
+  await callCore(endpoint, 'createRoutine', [{
+    threadId: thread.id, childBotId: sub.id, enabled: true, intervalMs: 60_000, repository: 'example/watch',
+  }, 'watch']);
+  const db = new DatabaseSync(join(directory, 'runtime.sqlite'), { readOnly: true });
+  try {
+    await vi.waitFor(() => {
+      expect(db.prepare('SELECT pr_number FROM routine_items').all()).toEqual([{ pr_number: 2 }]);
+    }, { timeout: 5000 });
+    expect((await callCore(endpoint, 'listRoutines', [{}]))[0]?.lastSuccessAt).toBeNull();
+  } finally {
+    db.close();
+  }
+  child.send({ type: 'stop' });
+  expect(await exit).toEqual([0, null]);
+}, 20_000);
+
 it('shares the Main deadline across a real Core restart, another routine and manual reads', async () => {
   const directory = await buildCore();
   const start = Date.now();

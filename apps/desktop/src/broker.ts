@@ -122,6 +122,10 @@ export function serve(child: ChildProcess, broker: Broker, secrets: readonly str
     }
     void dispatch(data, signal, value => send({ type: 'value', value }))
       .then(() => send({ type: 'end' }), (error: unknown) => {
+        if (data.type === 'pulls' && 'number' in data && !signal.aborted && error instanceof Error &&
+            'code' in error && error.code === 'invalid_response' && 'detailNotFound' in error && error.detailNotFound === true) {
+          return send({ type: 'detail_not_found' });
+        }
         if (data.type === 'pulls' && error instanceof Error && 'code' in error && error.code === 'rate_limit') {
           const delay = 'retryAfterMs' in error ? error.retryAfterMs : undefined;
           const until = 'blockedUntil' in error ? error.blockedUntil : undefined;

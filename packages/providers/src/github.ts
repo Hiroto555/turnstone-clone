@@ -25,6 +25,11 @@ export class GitHubCooldownError extends ProviderError {
   }
 }
 
+export class GitHubDetailNotFoundError extends ProviderError {
+  readonly detailNotFound = true;
+  constructor() { super('invalid_response'); }
+}
+
 export interface GitHubOptions {
   allowedRepositories?: () => readonly string[];
   /** Omit only for explicitly anonymous public reads. */
@@ -138,7 +143,7 @@ export class GitHubPullRequestReader implements GitHubReader {
     this.limits.delete(connection);
   }
 
-  private observe(response: Response, connection: string, cooldown: GitHubCooldown | undefined) {
+  private observe(response: Response, target: Target, connection: string, cooldown: GitHubCooldown | undefined) {
     const now = this.now();
     const serverDate = Date.parse(response.headers.get('date') ?? '');
     const reference = Number.isFinite(serverDate) ? serverDate : now;
@@ -151,6 +156,7 @@ export class GitHubPullRequestReader implements GitHubReader {
     try {
       checkStatus(response, reference);
     } catch (error) {
+      if (response.status === 404 && 'number' in target) throw new GitHubDetailNotFoundError();
       if (error instanceof ProviderError && error.code === 'rate_limit') {
         extend(error.retryAfterMs ?? 60_000);
         if (cooldown) this.checkLimit(connection, cooldown);
@@ -194,7 +200,7 @@ export class GitHubPullRequestReader implements GitHubReader {
         // Record response headers even when a cancelled consumer no longer needs the body.
         const response = await abortable((this.options.fetch ?? fetch)(url, {
           method: 'GET', redirect: 'error', headers, signal: combined,
-        }).then(response => this.observe(response, connection, cooldown)), combined);
+        }).then(response => this.observe(response, target, connection, cooldown)), combined);
         // Never follow the URL in Link; rebuild the next page on the pinned host.
         const more = /;\s*rel="next"/i.test(response.headers.get('link') ?? '');
         return { data: await json(response, combined), more };
