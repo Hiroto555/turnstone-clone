@@ -4,7 +4,7 @@ import {
   BrainResultSchema, BrainSnapshotSchema, type BrainResult, type BrainSnapshot,
 } from '@turnstone/shared';
 import { checkScope, digest, parseDocumentFile } from './document.js';
-import { atomicWrite, readText, type ScopeFile } from './files.js';
+import { atomicWrite, readText, stillStaged, type ScopeFile, type StagedFile } from './files.js';
 
 type Receipt = {
   key: string | null;
@@ -14,7 +14,7 @@ type Receipt = {
 
 export type Journal = {
   current: BrainSnapshot;
-  pending: Receipt | null;
+  pending: (Receipt & { staged?: StagedFile }) | null;
   receipts: Receipt[];
   uncertain: string[];
 };
@@ -98,7 +98,7 @@ export async function load(file: ScopeFile, base?: BrainSnapshot) {
   if (pending) {
     if (pending.result.snapshot.digest === disk.digest) {
       confirm(state, pending);
-    } else if (state.current.digest !== disk.digest) {
+    } else if (state.current.digest !== disk.digest && !stillStaged(file.path, pending.staged)) {
       // A third version appeared during recovery. Do not replay this request
       // automatically; remember potentially published IDs that vanished too.
       state.uncertain.push(pending.key ?? pending.request);

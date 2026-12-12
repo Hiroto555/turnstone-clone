@@ -36,11 +36,12 @@ export class FileBrainStore implements BrainStore {
   }
 
   async #load(file: ScopeFile, base?: BrainSnapshot) {
+    // Resolve pending publication durably before cleaning up its staging evidence.
+    const loaded = await load(file, base);
     if (!this.#recovered.has(file.path)) {
       await cleanupInterruptedWrites(file);
       this.#recovered.add(file.path);
     }
-    const loaded = await load(file, base);
     this.#watchers.get(file.path)?.observe(loaded.snapshot, loaded.external);
     return loaded;
   }
@@ -83,9 +84,9 @@ export class FileBrainStore implements BrainStore {
           throw new Error('Lossy Brain serialization');
         }
         if (text !== null) await atomicWrite(file.previous, text);
-        state.pending = pending;
-        await saveJournal(file, state);
-        const published = await atomicWrite(file.path, next, async () => {
+        const published = await atomicWrite(file.path, next, async staged => {
+          state.pending = { ...pending, staged };
+          await saveJournal(file, state);
           const latest = await readText(file.path);
           return digest(latest ?? '') === snapshot.digest && (latest === null) === (text === null);
         }, phase => this.#onPublication?.(file.scope, phase));
