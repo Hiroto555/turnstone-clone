@@ -128,6 +128,8 @@ header select { max-width: 210px; font-size: 13px; }
 .log article div { margin-top: 6px; line-height: 1.85; font-size: 15px; }
 .log .user { align-self: flex-end; background: #eff5f2; padding: 12px 18px; border-radius: 18px 18px 3px; }
 .stream strong { color: var(--accent); }
+.demo { margin-inline: 6%; display: flex; gap: 10px; align-items: center; }
+.demo button { color: var(--accent); }
 .compose {
   margin: 12px 6% 24px;
   background: white;
@@ -152,8 +154,20 @@ ol, ul { list-style: none; }
   overflow-wrap: anywhere;
 }
 .tree > ol > li { padding: 13px; }
-.tree ol ol { border-left: 2px solid #c8e2db; padding-left: 13px; margin: 14px 0 0 4px; }
+.generation { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.generation > .row { color: var(--accent); font-size: 12px; flex-wrap: wrap; }
+.generation ol { border-left: 2px solid #c8e2db; padding-left: 12px; margin: 10px 0 0 4px; }
+.generation li { position: relative; }
+.generation li + li { margin-top: 16px; }
+.generation li::before {
+  content: ""; position: absolute; top: 11px; left: -14px;
+  width: 8px; height: 8px; border-radius: 50%; background: #59998b; transform: translateX(-3px);
+}
+.generation .generation ol { padding-left: 5px; margin-left: 0; }
+.generation .generation li::before { display: none; }
+.tree .revise { margin-top: 10px; color: var(--accent); white-space: normal; }
 .tree small { display: block; }
+.tree .run-id { margin-bottom: 5px; }
 .badge { display: inline-block; font-size: 12px; padding: 3px 8px; border-radius: 6px; background: #eff1f2; }
 .running { background: #e4effc; color: #255284; }
 .succeeded, .ready { background: var(--mint); color: #155d49; }
