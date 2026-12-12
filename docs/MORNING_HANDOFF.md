@@ -1,8 +1,8 @@
 # Turnstone 朝の引き継ぎ｜2026-12-13
 
-**04:07 JST に固定した Linux 検証対象**：[7935a09bd7f9ce88259af61b79ff6f1274c9adf4](https://github.com/Hiroto555/turnstone-clone/commit/7935a09bd7f9ce88259af61b79ff6f1274c9adf4)（[#44](https://github.com/Hiroto555/turnstone-clone/pull/44) 統合直後の main）。[計画 §6](../Turnstone-overnight-plan.md) に沿った途中記録で、配布判定ではない。
+**起動・比較の基準**：[07f12aaa0946a5a3808f00bb55bc27c4672b678b](https://github.com/Hiroto555/turnstone-clone/commit/07f12aaa0946a5a3808f00bb55bc27c4672b678b)（[#46](https://github.com/Hiroto555/turnstone-clone/pull/46)・[#47](https://github.com/Hiroto555/turnstone-clone/pull/47) 統合後の main）。[GitHub Actions](https://github.com/Hiroto555/turnstone-clone/actions/runs/49016528639) の verify と electron は成功。[計画 §6](../Turnstone-overnight-plan.md) に沿った記録で、配布判定ではない。
 
-**Linux で型検査・lint・全試験・ビルド・初回起動を確認。** 子の承認待ちで Core を強制終了しても、次の自動巡回後に残った親の回答は 1 件。GitHub とモデルは模擬応答。管理 macOS は別の SHA の記録で、Mac 実機・実認証・配布は未検証。
+**この版に含まれるのは、旧 Codex プロセスとの競合対策と台帳の書き込み待ちの修正まで。** 旧 Core の再取得防止、手動照会の重複解消、詳細 404 後の巡回再開は別の合成版で検証した。GitHub・モデル・Codex CLI は模擬。Mac 実機・実認証・配布は未検証。
 
 ## 1. Mac で起動し、外部に送らずデモする
 
@@ -11,7 +11,7 @@ Git・nvm が使えるターミナルで、既存の作業を変更せずに検�
 ```sh
 git clone https://github.com/Hiroto555/turnstone-clone.git turnstone-morning
 cd turnstone-morning
-git switch --detach 7935a09bd7f9ce88259af61b79ff6f1274c9adf4
+git switch --detach 07f12aaa0946a5a3808f00bb55bc27c4672b678b
 nvm install && nvm use                 # .nvmrc: 22.24.0
 corepack enable
 pnpm --version                         # 10.34.10
@@ -46,9 +46,54 @@ Desktop の調査材料は対象リポジトリの **PR 番号・タイトル・
 
 ## 2. 実行結果と検証範囲
 
-### Linux｜7935a09（統合後の再検証）
+### main｜07f12aa の CI と統合済みの修正
 
-Ubuntu 22.04.5 x86_64、Node 22.24.0、pnpm 10.34.10、Electron 44.12.2、Playwright 1.65.0。上記 SHA の新規 detached worktree で開始し、既存の `node_modules`・ビルド成果物・アプリデータは使っていない。pnpm ストアは再利用した。04:12 JST の終了時にもリモートの main は同じ SHA だった。
+| ジョブ | この SHA のログで確認した結果 |
+|---|---|
+| [verify](https://github.com/Hiroto555/turnstone-clone/actions/runs/49016528639/job/150767865489) | 型検査・lint・通常 387/387（36 ファイル）・カオス 97/97（10 ファイル、実装 63＋参照 34）・ビルド成功 |
+| [electron](https://github.com/Hiroto555/turnstone-clone/actions/runs/49016528639/job/150767865229) | ビルド成功、Xvfb 上の実 Electron E2E 15/15 |
+
+- **[#46](https://github.com/Hiroto555/turnstone-clone/pull/46) Codex の専用領域**：[起動前に所有者を記録](../packages/providers/src/codex-profile.ts) し、POSIX では旧プロセス群の終了を確認できるまで同じ領域を使わせない。[異常終了試験](../tests/chaos/live-codex.test.ts) に加え、PR の Linux 模擬 CLI 検証で旧処理による上書きは修正前 15/15 回から修正後 0/15 回になった。群を離れた子孫や Windows の動作、実 Codex は未確認。
+- **[#47](https://github.com/Hiroto555/turnstone-clone/pull/47) 操作台帳**：WAL 設定後の専用接続だけ、SQLite の書き込み待ちを 1 文あたり最大 2 秒に延長。[別プロセスが 350 ms 占有する試験](../packages/providers/test/operation-ledger.test.ts) で、初期化時・引受時の競合後も同一 ID の引受と模擬送信は各 1 回で `confirmed`。操作を再実行する仕組みではなく、借用接続の待ち時間は変えない。
+
+### ローカル合成版｜07f12aa ＋ 3 件（Lead 共有、main の CI とは別）
+
+**04:43 JST 確認時点で 3 件とも未統合。** 下記の固定ヘッドを #48 → #49 → #50 と #50 → #48 → #49 の両順で合成し、競合なく同一ツリー `9e34391acd64d990cf344bd472dc7fd50d025811` になった。これはコミット SHA ではない。
+
+| PR・検証したヘッド | 基準版に残る問題と合成版の対策 |
+|---|---|
+| [#48](https://github.com/Hiroto555/turnstone-clone/pull/48) `5408a8a0b710d696d8093335a17d6517adbeaff5` | Main 異常終了後、孤立した旧 Core が期限切れの子の試行 2 を再取得し得る。Desktop のプロファイルごとに SQLite に所有世代を記録し、引受と同じトランザクションで照合する。通常の二重起動とは異なる |
+| [#49](https://github.com/Hiroto555/turnstone-clone/pull/49) `9ad26677fd2afd7b9b6bcae36254ac55f00b9ab7` | 「再確認」の直接照会と定期照会再開時の即時実行が重複する。手動照会を 1 回にまとめ、応答後に 60 秒のタイマーを設定する |
+| [#50](https://github.com/Hiroto555/turnstone-clone/pull/50) `4027d848be2433caef393a7458ff5d9e22171c60` | 毎回同じ 2 件の詳細 404 で後続に進めない。1 巡で累計 2 件目に停止する条件は維持し、現世代だけが停止した PR 番号を保存。次巡の新しい一覧でその次から読み、末尾から先頭へ戻る。停止位置がなければ先頭から。404 は未登録のまま、全件成功時だけ位置を消して成功時刻を進める |
+
+| 合成版の検証 | 結果 | 実測時間 |
+|---|---:|---:|
+| 型検査 | 成功 | 10.04 秒 |
+| lint | 成功 | 3.96 秒 |
+| 通常 | 406/406 | 30.89 秒 |
+| カオス（`CI=true`） | 97/97（参照 34 を含む） | 30.08 秒 |
+| ビルド | 成功 | 6.03 秒 |
+| 実 Electron（Xvfb） | 18/18 | 299.73 秒 |
+
+**SQLite の追加検証**：07f12aa、#48 単独、#50 単独で作った各 DB に合成版を 2 プロセス同時起動。所有世代は 1 つ、旧世代の巡回取得・書き込みは各 0 件。詳細 404 が 2 件続いた停止位置を再起動後も保持し、後続から再開して 5 件を重複なく登録。成功時に停止位置を消去し、全 DB で整合性正常・外部キー違反なし。
+
+初回の追加検証だけはビルド途中の生成物を読み込み、モジュール読込エラーになった。ビルド完了後に同じ検証が全件通り、統合不具合は再現しなかった。実サービス・実認証情報は使っていない。
+
+### 管理 Mac arm64｜実 Electron ＋ 模擬 CLI（Lead 共有、PR 別）
+
+| 検証版 | 異常終了後の観測 |
+|---|---|
+| #46 | 旧子プロセスの生存中は追加起動 0 件。終了後に新しい試験値を維持したが、「再確認」1 回で状態照会は 2 回発生 |
+| #49 | 旧子の生存中は追加起動 0 件。終了後の「再確認」で 1 回、60.058 秒後の自動照会で 1 回。模擬アカウントの変化を反映 |
+
+専用領域の保護と状態照会の回数は別の検証。実際のログインや Keychain の確認ではない。
+
+### 旧版の Linux 実測｜[7935a09bd7f9ce88259af61b79ff6f1274c9adf4](https://github.com/Hiroto555/turnstone-clone/commit/7935a09bd7f9ce88259af61b79ff6f1274c9adf4)（#44 統合後）
+
+<details>
+<summary>04:07〜04:12 JST の全試験・初回起動と追加検証（上の 2 版には流用しない）</summary>
+
+Ubuntu 22.04.5 x86_64、Node 22.24.0、pnpm 10.34.10、Electron 44.12.2、Playwright 1.65.0。7935a09 の新規 detached worktree で開始し、既存の `node_modules`・ビルド成果物・アプリデータは使っていない。pnpm ストアは再利用した。04:12 JST の終了時にもリモートの main は同じ SHA だった。
 
 以下は [CI](../.github/workflows/ci.yml) 相当のローカル実測値で、失敗・スキップは各テスト群とも 0。統合前のローカル候補と Git ツリー（`0655e6cb4b938b3e97407ba19eee0e685ba530ff`）は同じだが、結果は統合後の main で取り直した。
 
@@ -65,7 +110,7 @@ Ubuntu 22.04.5 x86_64、Node 22.24.0、pnpm 10.34.10、Electron 44.12.2、Playwr
 
 Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus 接続エラーと Node の SQLite 実験機能警告が出た。OS の鍵保管庫が使えたという意味ではない。
 
-### Playwright で確認した操作
+#### Playwright で確認した操作
 
 - **委任**：完了順が逆でも合流は 1 回／兄弟停止で親の回答なし／隔離された子自身の下書きを開く／3 回のクラッシュ後は自動再試行を止め、依頼の見直し・再承認で再送。
 - **朝のデモ**：§1 の復旧後、次の自動巡回でも親の回答は 1 件。模擬 GitHub は一覧・詳細・一覧の GET 計 3 回、模擬モデルは子と親の計 2 回。
@@ -74,10 +119,12 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 - **接続設定**：鍵のロック解除後に再取込不要／模擬ログインと再読込後の IPC 公開範囲／GitHub の取得は GET のみで本文を除外し、タイトル内の模擬秘密を非表示。
 - **ワークスペース**：復帰と再読込中の更新を重複なく反映／Bot・スレッド間で下書きを分離／共有・個別 Brain の保存と外部編集時の競合表示。
 
-### Linux｜同じ 7935a09 での追加検証（Lead 共有、上表の件数外）
+#### Linux｜同じ 7935a09 での追加検証（Lead 共有、上表の件数外）
 
 - **実 Electron**：通常の二重起動を 16 回試し、追加の Core は起動しなかった。12 回の巡回で合成 PR 8 件に対し、回答は各 1 件だった。
-- **模擬 Codex で再現した未修正の問題**：[Nuphos #469](https://github.com/nuphos/nuphos/pull/469) のホスト停止後に子プロセスが残った事例を基に、異常終了直後の再起動を検証した。呼び出し元が異常終了しても旧処理が 400 ms 続くと、即時再起動後に書いた新しい試験値を旧処理が **15/15 回**上書きした。通常終了または切断時に旧処理を中止する対照条件では **0/10 回**だった。実 Codex への影響は未確認で、この SHA に修正は含まれない。
+- **模擬 Codex での #46 修正前の再現**：[Nuphos #469](https://github.com/nuphos/nuphos/pull/469) のホスト停止後に子プロセスが残った事例を基に、異常終了直後の再起動を検証した。呼び出し元が異常終了しても旧処理が 400 ms 続くと、即時再起動後に書いた新しい試験値を旧処理が **15/15 回**上書きした。通常終了または切断時に旧処理を中止する対照条件では **0/10 回**だった。この旧版には #46 の修正は含まれない。
+
+</details>
 
 ### 以前の記録との違い
 
@@ -93,7 +140,7 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 - **実 Electron、外部は模擬**：[Playwright](../tests/e2e/desktop.ts) は sandbox 有効の Electron、Renderer、IPC、Core を使用。[サービスの代替](../tests/e2e/providers.ts) と [偽 Codex](../tests/e2e/codex.mjs) で GitHub・OpenAI の HTTP 応答、鍵保管・クリップボード・確認ダイアログ・ブラウザ認証を模擬した。復帰通知も擬似発火。[429 と再開](../packages/providers/test/routine-retry-after.test.ts) は模擬 HTTP での試験。
 - **未検証**：Mac 実機の起動・スリープ復帰・Keychain、公式 OAuth と実モデルの応答、実 GitHub の PR 取得、外部サービスへの書き込み、電源断、署名・公証・配布更新。単一配信の対象は SQLite と画面の**最終回答**で、外部 API の呼び出し・課金が必ず 1 回という保証ではない。
 
-### 旧版で未統合だった巡回の 3 件
+### 基準版に入っている巡回対策（#40・#42・#43）
 
 | 旧版の問題 | 今回確認した動作 | 残る制限 |
 |---|---|---|
@@ -121,7 +168,9 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 
 ## 3. OSS の事例から実装・回帰試験に反映したこと
 
-20 以上の OSS を扱う調査から、この SHA で実装側の試験まで確認できたものを抜粋した。調査中の提案や参照実装だけの合格は含めない。上流の試験をこちらで実行したという意味ではない。背景：[CLI・SSE](research/track1-agent-harness.md)／[永続実行](research/track2-durable-execution.md)／[Brain](research/track3-brain-files.md)／[認可](research/track4-electron-auth-mcp.md)／[常駐 Bot](research/track5-direct-clones-unknowns.md)／[複数委任と操作台帳](research/round3-multibot-mcp-packaging.md)／[巡回復旧](research/round4-routine-recovery.md)。
+**#50 の設計根拠（合成版）**：[Orca の順番の再修正](https://github.com/stablyai/orca/commit/86cd1d4ce6bdfca818b6ee6e9c9b6c01917d5a35) では毎ページ先頭から始めると後続ホストに順番が回らず、最後に処理したホストを記録した。[Nuphos の GitHub エラー分類](https://github.com/nuphos/nuphos/commit/af37f38fbbec8785a5acbbcb4b73daa84cb8fe1f) では 404 は対象の不在だけでなく権限不足でも起こる。そこで [#50 の回帰試験](https://github.com/Hiroto555/turnstone-clone/blob/4027d848be2433caef393a7458ff5d9e22171c60/packages/providers/test/routine-detail.test.ts) では、全件 404 なら 1 巡の詳細 GET は 2 件まで、99・100 番が 404 でも次巡で 101 番を登録できることを確認する。
+
+20 以上の OSS を扱う調査から、基準版 07f12aa で実装側の試験まで確認できたものを抜粋した。調査中の提案や参照実装だけの合格は含めない。上流の試験をこちらで実行したという意味ではない。背景：[CLI・SSE](research/track1-agent-harness.md)／[永続実行](research/track2-durable-execution.md)／[Brain](research/track3-brain-files.md)／[認可](research/track4-electron-auth-mcp.md)／[常駐 Bot](research/track5-direct-clones-unknowns.md)／[複数委任と操作台帳](research/round3-multibot-mcp-packaging.md)／[巡回復旧](research/round4-routine-recovery.md)。
 
 | 上流の事例 | Turnstone で守る条件 | 合格した回帰試験 |
 |---|---|---|
@@ -156,9 +205,10 @@ Linux の日本語表示には Noto Sans CJK JP を一時指定した。D-Bus �
 
 **次の優先順**
 
-1. 模擬環境で、詳細 404 が複数続く場合の回収方法と、Reader 再生成時に時計が進んだ場合の待機方針を決める。
-2. Mac 実機で §1 と上の認証・再起動・解除を確認し、OS・CPU・CLI 版と各結果だけを記録する。
-3. スリープ復帰と子の承認待ちを組み合わせ、再接続後の下書き・重複・再承認を実機で確認する。
-4. 別途許可を得た場合のみ、読み取り専用 GitHub と実モデルの疎通を分けて確認する。料金・送信対象を確認するまで実行しない。
+1. #48・#49・#50 の統合後、新しい main のツリーを合成版と比較し、下記の再検証と SQLite の追加検証を行う。旧 Core の再取得、状態照会の二重実行、404 後の取りこぼしを個別に確認する。
+2. 模擬環境で、Reader 再生成と時計の前進が重なった場合の 429 待機方針を決める。
+3. Mac 実機で §1 と上の認証・再起動・解除を確認し、OS・CPU・CLI 版と各結果だけを記録する。
+4. スリープ復帰と子の承認待ちを組み合わせ、再接続後の下書き・重複・再承認を実機で確認する。
+5. 別途許可を得た場合のみ、読み取り専用 GitHub と実モデルの疎通を分けて確認する。料金・送信対象を確認するまで実行しない。
 
-**朝の最終更新**：`git fetch origin main` → `git worktree add --detach ../turnstone-final-$(date +%s) origin/main` → 新しい作業ツリーで `git rev-parse HEAD` と `git status --short` を確認。§1 の Node・pnpm を使い §2 を上から再実行する。終了時に `git ls-remote origin refs/heads/main` と照合し、時刻・冒頭と起動例の SHA・各件数（参照版は分離）・実機結果・未検証事項を一緒に更新する。先端が動いたら結果を流用せず旧 SHA の記録として残す。失敗時はコマンド・試験名・再現条件を残し、試験を削除・緩和しない。
+**朝の最終更新**：`git fetch origin main` → `git worktree add --detach ../turnstone-final-$(date +%s) origin/main` → 新しい作業ツリーで `git rev-parse HEAD` と `git status --short` を確認。§1 の Node・pnpm で `pnpm install --frozen-lockfile` 後、[CI](../.github/workflows/ci.yml) の順に型検査・lint・通常・カオス（`CI=true`）・ビルド・Xvfb での E2E を再実行する。ビルド完了後に空の設定ディレクトリで `pnpm desktop` の初回起動と正常終了も確認する。終了時に `git ls-remote origin refs/heads/main` と照合し、時刻・冒頭と起動例の SHA・各件数（参照版は分離）・実機結果・未検証事項を一緒に更新する。先端が動いたら結果を流用せず旧 SHA の記録として残す。失敗時はコマンド・試験名・再現条件を残し、試験を削除・緩和しない。
