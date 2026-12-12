@@ -2,10 +2,10 @@ import { join } from 'node:path';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { RuntimeStore, Worker, type ApprovalRequest } from '@turnstone/core-runtime';
 import {
-  GitHubPullRequestReader, HISTORY_LIMIT, MockProvider, PullRequestScheduler, ResumableConversation,
+  GitHubPullRequestReader, HISTORY_LIMIT, MockProvider, ProviderError, PullRequestScheduler, ResumableConversation,
 } from '@turnstone/providers';
 import { PullRequestSchema, type ProviderRequest } from '@turnstone/shared';
-import { profile } from './harness.js';
+import { barrier, profile } from './harness.js';
 import { routineContracts } from './routine.contract.js';
 import type { ScheduleIO, ScheduleTarget } from './routine.js';
 
@@ -110,6 +110,64 @@ function schedule(io: ScheduleIO): ScheduleTarget {
 
 routineContracts(schedule, io => new ResumableConversation(io));
 
+test.each(['detail', 'success', 'rate_limit'])(
+  'a late %s cannot change a routine resumed at the exact old nextRunAt', async response => {
+    const path = join(profile(), 'runtime.sqlite');
+    const store = new ScheduleStore(path);
+    const other = new ScheduleStore(path);
+    onTestFinished(() => { store.close(); other.close(); });
+    const bot = { instructions: '', model: 'model', provider: 'mock' } as const;
+    const lead = store.createBot('parent', { ...bot, name: 'parent' });
+    const child = store.createBot('child', { ...bot, name: 'child' });
+    const { id: threadId } = store.createThread('thread', { botId: lead.id });
+    const repository = 'org/project';
+    const routine = store.createRoutine('routine', {
+      threadId, repository, enabled: true, intervalMs: 60_000, childBotId: child.id,
+    });
+    const pr = { repository, number: 42, title: 'PR', body: 'old', author: 'author', createdAt: 0, updatedAt: 1 };
+    const pending = barrier();
+    const resume = barrier();
+    const scheduler = new PullRequestScheduler({
+      async *listOpen() {
+        if (response === 'detail') yield pr;
+        else {
+          pending.release();
+          await resume.reached;
+          if (response === 'rate_limit') throw new ProviderError('rate_limit', 120_000);
+        }
+      },
+      async get() {
+        pending.release();
+        await resume.reached;
+        return pr;
+      },
+    }, store.routines, () => 0);
+    const signal = new AbortController().signal;
+    const scan = scheduler.tick(0, signal);
+    await pending.reached;
+    other.time = 60_000;
+    other.setRoutineEnabled('off', { routineId: routine.id, enabled: false });
+    other.setRoutineEnabled('on', { routineId: routine.id, enabled: true });
+    const expected = { ...routine, nextRunAt: other.time };
+    expect(other.listRoutines()).toEqual([expected]);
+    const before = other.getThread(threadId);
+    resume.release();
+    if (response === 'rate_limit') await expect(scan).rejects.toMatchObject({ code: 'rate_limit' });
+    else await scan;
+    expect(other.registrations()).toEqual([]);
+    expect(other.getThread(threadId)).toEqual(before);
+    expect(other.listRoutines()).toEqual([expected]);
+
+    await new PullRequestScheduler({
+      async *listOpen() { yield pr; },
+      async get() { return { ...pr, body: 'fresh' }; },
+    }, other.routines).tick(other.time, signal);
+    expect(store.registrations()).toEqual([42]);
+    expect(store.getThread(threadId).runs.map(run => run.prompt)).toEqual([expect.stringContaining('fresh')]);
+    expect(store.listRoutines()).toEqual([{ ...routine, nextRunAt: 120_000, lastSuccessAt: other.time }]);
+  },
+);
+
 test.each(['deny parent', 'partial child'])('a saved routine cannot bypass provider approval: %s', async fault => {
   const store = new ScheduleStore(join(profile(), 'runtime.sqlite'));
   onTestFinished(() => store.close());
@@ -120,8 +178,9 @@ test.each(['deny parent', 'partial child'])('a saved routine cannot bypass provi
   const routine = store.createRoutine('routine', {
     threadId, repository: 'org/project', enabled: true, intervalMs: 60_000, childBotId: child.id,
   });
-  expect(store.routines.claim(routine, 60_000)).toBe(true);
-  const claimed = { ...routine, nextRunAt: 60_000 };
+  const claimed = store.routines.claim(store.routines.due(0)[0]!, 60_000);
+  expect(claimed).toEqual({ ...routine, generation: 1, nextRunAt: 60_000 });
+  if (!claimed) throw new Error('claim failed');
   expect(store.routines.enqueue(claimed, 42, 'review')).toBe(true);
   const root = store.getThread(threadId).runs[0]!;
   const approvals: ApprovalRequest[] = [];

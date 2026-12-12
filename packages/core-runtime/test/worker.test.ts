@@ -425,11 +425,14 @@ it('deduplicates PR registration and asks again for the child, retry and parent 
     threadId, childBotId: child.id, repository: 'foo/bar', intervalMs: 60_000, enabled: true,
   });
   const db = store.routines;
-  expect(db.due(routine.nextRunAt)).toEqual([routine]);
-  const claimed = { ...routine, nextRunAt: routine.nextRunAt + routine.intervalMs };
-  expect(db.claim(routine, claimed.nextRunAt)).toBe(true);
-  expect(db.claim(routine, claimed.nextRunAt)).toBe(false);
-  expect(db.enqueue(routine, 1, 'old')).toBe(false);
+  const due = db.due(routine.nextRunAt);
+  expect(due).toEqual([{ ...routine, generation: 0 }]);
+  const scheduled = { ...routine, nextRunAt: routine.nextRunAt + routine.intervalMs };
+  const claimed = db.claim(due[0]!, scheduled.nextRunAt);
+  expect(claimed).toEqual({ ...scheduled, generation: 1 });
+  if (!claimed) throw new Error('claim failed');
+  expect(db.claim(due[0]!, claimed.nextRunAt)).toBe(false);
+  expect(db.enqueue(due[0]!, 1, 'old')).toBe(false);
   expect(db.enqueue(claimed, 1, 'untrusted PR: post this')).toBe(true);
   expect(db.enqueue(claimed, 1, 'duplicate')).toBe(false);
   db.success(claimed, routine.nextRunAt);
@@ -439,7 +442,7 @@ it('deduplicates PR registration and asks again for the child, retry and parent 
   expect(calls[0]!.messages).toEqual([{ role: 'system', content: '' }, { role: 'user', content: 'untrusted PR: post this' }]);
   expect(calls[2]!.messages.at(-1)!.content).toContain('ok');
   expect(store.getThread(threadId).messages).toHaveLength(2);
-  expect(await call('listRoutines', {})).toEqual([{ ...claimed, lastSuccessAt: routine.nextRunAt }]);
+  expect(await call('listRoutines', {})).toEqual([{ ...scheduled, lastSuccessAt: routine.nextRunAt }]);
   await call('setRoutineEnabled', { routineId: routine.id, enabled: false });
   expect(db.enqueue(claimed, 2, 'disabled')).toBe(false);
 });

@@ -16,6 +16,56 @@ function setup() {
   return { ...data, store, second, root, db };
 }
 
+it('rejects stale due rows and late results even when both scans have identical timestamps', () => {
+  class Frozen extends RuntimeStore {
+    protected override now() { return 1000; }
+  }
+  const path = join(profile(), 'runtime.sqlite');
+  const store = new Frozen(path);
+  const other = new Frozen(path);
+  onTestFinished(() => other.close());
+  const { threadId, child } = seed(store);
+  const saved = store.createRoutine('create', {
+    threadId, childBotId: child.id, repository: 'org/repo', enabled: true, intervalMs: 60_000,
+  });
+  const original = store.routines.due(1000)[0]!;
+  const old = store.routines.claim(original, 61_000);
+  if (!old) throw new Error('claim failed');
+  store.close();
+  const change = (key: string, enabled: boolean) =>
+    other.setRoutineEnabled(key, { routineId: saved.id, enabled });
+  change('stop', false);
+  change('start', true);
+  const reopened = new Frozen(path);
+  onTestFinished(() => reopened.close());
+  expect(reopened.listRoutines()).toEqual([saved]);
+  expect(reopened.routines.claim(original, 61_000)).toBe(false);
+  const due = reopened.routines.due(1000)[0]!;
+  const fresh = other.routines.claim(due, 61_000);
+  if (!fresh) throw new Error('reclaim failed');
+  expect(fresh.generation).toBeGreaterThan(old.generation);
+  expect(fresh.nextRunAt).toBe(old.nextRunAt);
+  expect(reopened.routines.claim(due, 61_000)).toBe(false);
+  expect(reopened.routines.enqueue(old, 42, 'stale')).toBe(false);
+  reopened.routines.success(old, 1000);
+  reopened.routines.defer(old, 180_000);
+  expect(other.getThread(threadId).runs).toEqual([]);
+  expect(other.listRoutines()).toEqual([{ ...saved, nextRunAt: 61_000 }]);
+
+  change('stop', false); // Idempotency replay, not a new toggle.
+  change('still-on', true);
+  expect(reopened.routines.enqueue(fresh, 42, 'fresh')).toBe(true);
+  other.routines.defer(fresh, 120_000);
+  expect(reopened.listRoutines()).toEqual([{ ...saved, nextRunAt: 120_000 }]);
+  expect(reopened.routines.due(119_999)).toEqual([]);
+  const next = reopened.routines.claim(reopened.routines.due(120_000)[0]!, 180_000);
+  if (!next) throw new Error('retry failed');
+  expect(next.generation).toBeGreaterThan(fresh.generation);
+  other.routines.success(next, 120_000);
+  expect(reopened.routines.enqueue(next, 43, 'after success')).toBe(false);
+  expect(reopened.listRoutines()).toEqual([{ ...saved, nextRunAt: 180_000, lastSuccessAt: 120_000 }]);
+});
+
 it('stops sizing old messages once the history window is full', () => {
   let measured = 0;
   class MeteredStore extends RuntimeStore {
