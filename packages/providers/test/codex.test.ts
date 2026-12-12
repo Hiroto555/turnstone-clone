@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CodexProvider } from '../src/index.js';
 
@@ -72,6 +73,35 @@ it('drains an aborted CLI before runtime shutdown resolves', async () => {
     expect(() => process.kill(pid, 0)).toThrow();
   } finally {
     await stream.return(undefined);
+  }
+});
+
+it.skipIf(process.platform === 'win32')('waits for the group after wrapper exit without touching another profile', async () => {
+  const { options, provider } = await fixture('wrapper');
+  const other = await fixture('pause');
+  const input = { runId: 'r', model: 'chosen', messages: [{ role: 'user' as const, content: 'prompt' }] };
+  const cancel = new AbortController();
+  const stream = provider.stream(input, cancel.signal);
+  const independent = other.provider.stream(input, new AbortController().signal);
+  const writes = () => readFile(join(options.codexHome, 'writes'), 'utf8');
+  try {
+    expect((await independent.next()).value).toMatchObject({ type: 'delta' });
+    expect((await stream.next()).value).toMatchObject({ type: 'delta' });
+    const pid = Number(await readFile(join(options.codexHome, 'pid'), 'utf8'));
+    const otherPid = Number(await readFile(join(other.options.codexHome, 'pid'), 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+    await vi.waitFor(async () => expect((await writes()).length).toBeGreaterThan(1));
+    cancel.abort();
+    await provider.drain();
+    expect(() => process.kill(-pid, 0)).toThrow();
+    expect(() => process.kill(otherPid, 0)).not.toThrow();
+    const final = await writes();
+    expect((await new CodexProvider(options).status()).status).toBe('ready');
+    await delay(80);
+    expect(await writes()).toEqual(final);
+  } finally {
+    await Promise.all([provider.drain(), other.provider.drain()]);
+    await Promise.all([stream.return(undefined), independent.return(undefined)]);
   }
 });
 
@@ -166,6 +196,13 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   if (mode === 'approval') return send({method:'item/commandExecution/requestApproval',id:96,params:{}});
   event('item/agentMessage/delta', {...ids, turnId:'stale',delta:'stale'});
   reply({turn:{id:'v'}});
+  if (mode === 'wrapper') {
+    require('node:child_process').spawn(process.execPath, ['-e',
+      "process.on('SIGTERM', () => {}); setInterval(() => require('node:fs').appendFileSync('writes', 'x'), 10)"
+    ], { stdio: 'ignore' }).unref();
+    event('item/agentMessage/delta', {...ids, delta:'partial'});
+    return process.stdout.end(() => process.exit(0));
+  }
   if (mode === 'pause') {
     process.on('SIGTERM', () => {});
     setInterval(() => {}, 1000);

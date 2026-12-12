@@ -97,16 +97,17 @@ export async function follow(
   publish: (notice: Notice) => void,
 ) {
   let backoff = 300;
-  let filter: ReturnType<typeof eventFilter> | undefined;
-  let lastToken: string | undefined;
+  const tokens: string[] = [];
+  const filter = eventFilter(tokens);
   while (!signal.aborted) {
     const connection = new AbortController();
     const timeout = setTimeout(() => connection.abort(), 60_000);
     try {
       const server = endpoint();
-      if (lastToken !== server.token) {
-        lastToken = server.token;
-        filter = eventFilter([server.token]);
+      if (tokens[0] !== server.token) {
+        // Keep split-frame context across a Core restart, including its previous bearer.
+        tokens.unshift(server.token);
+        if (tokens.length > 2) tokens.pop();
       }
       const response = await request(server, sse.path + '?' + new URLSearchParams({ threadId }), {
         headers: { Accept: sse.contentType, [sse.cursorHeader]: String(cursor) },
@@ -120,7 +121,7 @@ export async function follow(
       for await (const event of readEvents(response, threadId, () => timeout.refresh())) {
         if (signal.aborted) return;
         if (event.id <= cursor) continue;
-        publish({ event: sse.event.parse(filter!(event)) });
+        publish({ event: sse.event.parse(filter(event)) });
         cursor = event.id;
         backoff = 300;
       }

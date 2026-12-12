@@ -106,11 +106,47 @@ it('does not import a late clipboard result after sign-out', async () => {
   expect(native.clear).not.toHaveBeenCalled();
 });
 
+it('bounds a stuck drain, cancels pending login and prevents profile reuse', async () => {
+  const { vault, native } = fixture();
+  const drain = vi.fn(() => new Promise<void>(() => {}));
+  const login = vi.fn(async (signal: AbortSignal) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    return { provider: 'chatgpt', status: 'signed_out' } as const;
+  });
+  const status = vi.fn();
+  class CodexProvider {
+    signIn = login;
+    signOut = vi.fn();
+    status = status;
+    drain = drain;
+  }
+  const auth = new Auth(vault, directory, native, async () => ({
+    CodexProvider, GitHubPullRequestReader: vi.fn() as never,
+  }));
+  const pending = auth.signIn('chatgpt');
+  await vi.waitFor(() => expect(login).toHaveBeenCalledOnce());
+  vi.useFakeTimers();
+  try {
+    const closing = auth.dispose();
+    expect(auth.dispose()).toBe(closing);
+    await expect(pending).rejects.toThrow();
+    expect(drain).toHaveBeenCalledOnce();
+    const timedOut = expect(closing).rejects.toThrow('timed out');
+    await vi.advanceTimersByTimeAsync(2500);
+    await timedOut;
+    expect((await auth.status('chatgpt')).status).toBe('unavailable');
+    expect(status).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('delegates OAuth to a single Codex client, confines browser opens and propagates expiry', async () => {
   const { vault, native } = fixture();
   const provider = 'chatgpt' as const;
   let target = 'https://auth.openai.com.evil.example/oauth/authorize';
   class CodexProvider {
+    async drain() {}
     constructor(private config: { openExternal(value: string): Promise<void> }) {}
     async status() { return { provider, status: 'reauth_required' as const }; }
     async signIn() {

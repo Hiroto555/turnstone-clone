@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { lines, parseJson } from './http.js';
 import { abortable, invalid, object, ProviderError } from './stream.js';
 
@@ -45,18 +46,21 @@ function launch(home: string, executable: string) {
   });
 }
 
-function terminate(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals) {
+function signalOwner(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals | 0) {
   if (!child.pid) return false;
   try {
     if (process.platform !== 'win32') return process.kill(-child.pid, signal);
     return child.exitCode === null && !child.signalCode && child.kill(signal);
-  } catch { return false; }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw new ProviderError('unavailable');
+  }
 }
 
 function grace(closed: Promise<void>, ms: number) {
-  return new Promise<void>(resolve => {
-    const timer = setTimeout(resolve, ms);
-    void closed.then(() => { clearTimeout(timer); resolve(); });
+  return new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => resolve(false), ms);
+    void closed.then(() => { clearTimeout(timer); resolve(true); });
   });
 }
 
@@ -104,7 +108,7 @@ export class CodexRpc {
   }
 
   private interrupt = () => {
-    void this.close();
+    void this.close().catch(() => {}); // The caller and drain await the same result.
   };
 
   close() {
@@ -113,19 +117,22 @@ export class CodexRpc {
 
   private async shutdown() {
     this.signal.removeEventListener('abort', this.interrupt);
-    try {
-      this.child.stdin.end();
-      this.child.stdout.destroy();
-      this.child.stderr.destroy();
-      await grace(this.closed, 150);
-      if (terminate(this.child, 'SIGTERM')) {
-        await grace(this.closed, 300);
-        terminate(this.child, 'SIGKILL');
-      }
-      await this.closed;
-    } finally {
-      this.unlock();
+    this.child.stdin.end();
+    this.child.stdout.destroy();
+    this.child.stderr.destroy();
+    await grace(this.closed, 150);
+    if (signalOwner(this.child, 'SIGTERM')) {
+      await grace(this.closed, 300);
+      signalOwner(this.child, 'SIGKILL');
     }
+    // A wrapper may exit before its process group. Never release an unconfirmed profile.
+    const deadline = performance.now() + 1_000;
+    if (!await grace(this.closed, 1_000)) throw new ProviderError('timeout');
+    while (signalOwner(this.child, 0)) {
+      if (performance.now() >= deadline) throw new ProviderError('timeout');
+      await delay(10);
+    }
+    this.unlock();
   }
 
   private send(frame: Json) {

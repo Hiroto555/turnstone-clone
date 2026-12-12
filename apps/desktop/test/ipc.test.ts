@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { WorkspaceBridge } from '../src/bridge.js';
 import { register } from '../src/ipc.js';
 import { eventFilter, publicData } from '../src/privacy.js';
+import { createLogger } from '../../../packages/providers/src/logger.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -112,4 +113,52 @@ it('masks nested credentials, OAuth codes, repeated references, and tokens split
     type: 'run.delta', id: id + 1, text, attempt: 1, threadId: 't', runId: 'r', createdAt: 1,
   }));
   expect(JSON.stringify(chunks)).not.toContain('private');
+});
+
+const marker = 'SyntheticOnly_8F93B55C';
+const examples = [
+  'Bearer ' + marker, 'sk-' + marker, 'github_pat_' + marker, 'xoxb-' + marker,
+  '?code=' + marker, 'Cookie: id=' + marker, 'Authorization: Basic ' + marker,
+  JSON.stringify({ client_secret: marker }), JSON.stringify({ 'api-key': 'with spaces ' + marker }),
+];
+
+it('isolates the same markers across nested diagnostics, serialized DTOs and IPC', async () => {
+  const repository = 'acme/sk-tools';
+  const exception = Object.assign(new Error(marker, { cause: new Error(marker) }), { context: marker });
+  const record = { operation: 'github.list', details: [
+    { 'client-secret': marker, refreshToken: marker, api_key: marker, 'set-cookie': marker },
+    { headers: { arbitrary: marker }, env: { ANY: marker }, details: [exception] },
+    ...examples.map(title => ({ title, repository })),
+  ] };
+  const lines: string[] = [];
+  const log = createLogger(line => lines.push(line), () => [marker]);
+  log('error', { ...record, details: [...record.details, { code: marker, status: 'sk-' + marker }] });
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('github.list');
+  expect(lines[0]).not.toContain(marker);
+  expect(JSON.stringify(publicData(record))).not.toContain(marker);
+  const { call, listPullRequests, signIn } = fixture();
+  signIn.mockRejectedValueOnce(exception);
+  await expect(call('signIn', 'openai')).rejects.toThrow(/^Operation unavailable$/);
+  listPullRequests.mockResolvedValue(examples.map((title, index) => ({
+    repository, number: index + 1, title, body: marker, author: 'bot', createdAt: 1, updatedAt: 2,
+  })));
+  const result = await call('listPullRequests', repository);
+  expect(result).toMatchObject(examples.map(() => ({ repository, body: '', author: 'bot' })));
+  expect(JSON.stringify(result)).not.toContain(marker);
+});
+
+it('filters every split point before deltas can reconstruct a marker, independently per attempt', () => {
+  const delta = (text: string, id: number, attempt = 1) => ({
+    type: 'run.delta' as const, id, text, attempt, threadId: 't', runId: 'r', createdAt: 1,
+  });
+  for (const text of [...examples, marker]) {
+    for (let offset = 0; offset <= text.length; offset++) {
+      const filter = eventFilter(text === marker ? [marker] : []);
+      const output = [text.slice(0, offset), text.slice(offset)].map((chunk, i) => filter(delta(chunk, i + 1)));
+      expect(output.map(event => event.type === 'run.delta' && event.text).join('')).not.toContain(marker);
+      if (text === marker) expect(JSON.stringify(output)).not.toContain(marker.slice(0, 5));
+      expect(filter(delta('ordinary text', 3, 2))).toMatchObject({ text: 'ordinary text' });
+    }
+  }
 });
