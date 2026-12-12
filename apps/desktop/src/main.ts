@@ -24,17 +24,22 @@ async function openWindow() {
   await window.loadFile(page);
 }
 
-await app.whenReady();
-session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-session.defaultSession.setPermissionCheckHandler(() => false);
-ipcMain.handle('turnstone:info', (event): DesktopInfo => {
-  if (!window || event.sender !== window.webContents ||
-      event.senderFrame !== window.webContents.mainFrame ||
-      event.senderFrame.url !== pathToFileURL(page).href) {
-    throw new Error('Forbidden');
-  }
-  return { version: app.getVersion() };
+// Electron emits ready only after the ESM entry point finishes evaluating.
+app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  ipcMain.handle('turnstone:info', (event): DesktopInfo => {
+    if (!window || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame ||
+        event.senderFrame.url !== pathToFileURL(page).href) {
+      throw new Error('Forbidden');
+    }
+    return { version: app.getVersion() };
+  });
+  app.on('activate', () => { if (!window) void openWindow(); });
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+  return openWindow();
+}).catch(() => {
+  console.error('Desktop startup failed');
+  app.exit(1);
 });
-app.on('activate', () => { if (!window) void openWindow(); });
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-await openWindow();
