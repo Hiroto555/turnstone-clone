@@ -71,13 +71,22 @@ export const DelegationInputSchema = z.strictObject({
   childBotId: IdSchema,
   prompt: RunInputSchema.shape.prompt,
 });
-export const DelegationSchema = z.strictObject({
+export const MAX_FANOUT = 8;
+const legacyDelegation = z.strictObject({
   parentRunId: IdSchema,
   stepKey: IdSchema,
   childRunId: IdSchema,
   createdAt: TimestampSchema,
   resolvedAt: TimestampSchema.nullable(),
 });
+export const GenerationDelegationSchema = legacyDelegation.extend({
+  generation: z.int().positive(),
+  ordinal: z.int().min(0).lt(MAX_FANOUT),
+});
+export type GenerationDelegation = z.infer<typeof GenerationDelegationSchema>;
+// A conversation can contain both historical events and new generation-aware snapshots.
+export const DelegationSchema = GenerationDelegationSchema.partial({ generation: true, ordinal: true })
+  .refine(d => (d.generation === undefined) === (d.ordinal === undefined));
 export type Delegation = z.infer<typeof DelegationSchema>;
 
 export const MessageSchema = z.strictObject({

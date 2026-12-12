@@ -35,8 +35,15 @@ await runtime.close();
   `Idempotency-Key` が必要。同じ操作の再送ではキーと入力を維持する。
   SSE はスレッドごとに、適用済みの最後のイベント ID を `Last-Event-ID` に指定する。
   画面状態を失った場合は `getThread` の一覧と cursor から再開する。
-- 通常の親には任意の同期 `delegate(run)` で `{stepKey, childBotId, prompt}` を返せる。
-  Routine は登録済みの委任先を使う。子の結果は親が消費するまで未解決の委任として残る。
+- 通常の親には同期 `delegate(run)` で `{stepKey, childBotId, prompt}` 単体または
+  1〜8 件の配列を返せる。stepKey は集合内で一意、入力合計は UTF-8 で 256 KiB まで。
+  全成功時は指定順で結果を要約する（複数結果の指示文込みで 1 MiB まで）。
+  一件でも失敗・隔離されたら未完の兄弟とその子孫を停止し、親も失敗にする。
+  Routine は従来どおり登録済みの単一の委任先を使う。
+- `store.delegate(lease, steps, batchKey?)` は同じキーと同じ計画なら既存の子を返す。
+  省略時は stepKey 集合をキーにする。同じ stepKey 群を次の世代でも使う場合は、
+  別の固定 batchKey を渡す。lease の attempt は計画の識別子ではない。
+  子の終端結果を保存後、`reconcile()` が最後の結果の消費と親の再予約を同時に確定する。
   単一配信の対象は SQLite の最終メッセージであり、外部モデルの呼出回数ではない。
 - `approve(request, signal)` を注入すると、親・子・再試行ごとのモデル呼出前に
   明示的な許可が必要になる。保存済みの予定は実行条件であり、操作承認ではない。
@@ -47,6 +54,9 @@ await runtime.close();
   Core 自体の強制終了時は OS のプロセス監督も併用する。再起動後に古い PID を使って終了しない。
 
 ## 検証
+
+初回起動時に旧プロファイルは SQLite の単一取引で v2 に移行する。更新前に Core を停止し
+プロファイルをバックアップする。移行後は旧 Core で開かない。
 
 `pnpm test packages/core-runtime` は実 SQLite とループバックを使う。
 再起動試験ではその場でコンパイルした Core を別プロセスで実行し、委任・子の取得・
