@@ -6,6 +6,9 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./main": {
+      "default": "./dist/main.js"
     }
   },
   "scripts": {
