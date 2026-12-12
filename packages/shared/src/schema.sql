@@ -65,6 +65,27 @@ CREATE TABLE IF NOT EXISTS leases (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS lease_expiry ON leases(expires_at);
 
+-- Additive v1 extension: existing leases have no process evidence.
+CREATE TABLE IF NOT EXISTS lease_processes (
+  run_id TEXT PRIMARY KEY REFERENCES leases(run_id) ON DELETE CASCADE,
+  generation TEXT NOT NULL,
+  pid INTEGER NOT NULL CHECK (pid > 0),
+  isolated INTEGER NOT NULL CHECK (isolated IN (0, 1))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS crash_recoveries (
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  generation TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  recovered_at INTEGER NOT NULL,
+  shared_exit INTEGER NOT NULL CHECK (shared_exit IN (0, 1)),
+  manual_resume_eligible INTEGER NOT NULL CHECK (manual_resume_eligible IN (0, 1)),
+  PRIMARY KEY (run_id, generation, attempt)
+) STRICT;
+CREATE INDEX IF NOT EXISTS recovery_window ON crash_recoveries(run_id, recovered_at);
+CREATE INDEX IF NOT EXISTS recovery_generation ON crash_recoveries(generation);
+
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   scope TEXT NOT NULL,
   key TEXT NOT NULL,

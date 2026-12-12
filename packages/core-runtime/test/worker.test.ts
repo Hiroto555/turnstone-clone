@@ -2,8 +2,138 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { Provider, ProviderRequest } from '@turnstone/shared';
-import { ApprovalGate, RuntimeStore, Worker, type ApprovalRequest } from '../src/index.js';
+import { ApprovalGate, RuntimeStore, StaleLease, Worker, type ApprovalRequest, type WalSample } from '../src/index.js';
+import { WriterBusy } from '../src/database.js';
 import { database, profile, seed, serve } from './fixtures.js';
+
+it('backs off PASSIVE while a reader pins 2048 commits, then converges without losing events', async () => {
+  const dir = profile();
+  const store = new RuntimeStore(join(dir, 'runtime.sqlite'));
+  const reader = database(dir);
+  const { input, threadId } = seed(store);
+  store.startRun('first', input);
+  const lease = store.claim('writer')!;
+  const samples: WalSample[] = [];
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
+  const worker = new Worker(store, { onCheckpoint: sample => samples.push(sample) });
+  try {
+    reader.exec('BEGIN');
+    const snapshot = reader.prepare('SELECT count(*) n FROM events');
+    const before = snapshot.get();
+    const chunks = Array.from({ length: 2048 }, (_, i) => 'chunk-' + i);
+    for (const [i, text] of chunks.entries()) {
+      store.delta(lease, text);
+      if ((i + 1) % 64 === 0) vi.advanceTimersByTime(1000);
+    }
+    store.complete(lease, 'delivered');
+    expect(snapshot.get()).toEqual(before);
+    expect(samples.length).toBeGreaterThan(1);
+    expect(samples.length).toBeLessThanOrEqual(6);
+    const pinned = samples.at(-1)!;
+    expect(pinned.lag).toBe(pinned.log - pinned.checkpointed);
+    expect(pinned.lag).toBeGreaterThan(1000);
+    expect(pinned.stalledMs).toBeGreaterThan(10_000);
+    reader.exec('COMMIT');
+    vi.advanceTimersByTime(30_000);
+    expect(samples.at(-1)).toMatchObject({ lag: 0, stalledMs: 0, busy: false });
+    const events = store.events(threadId, 0, 3000);
+    expect(events.flatMap(e => e.type === 'run.delta' ? [e.text] : [])).toEqual(chunks);
+    expect(events.filter(e => e.type === 'message.created' && e.message.role === 'assistant')).toHaveLength(1);
+  } finally {
+    if (reader.isTransaction) reader.exec('ROLLBACK');
+    await worker.close();
+    vi.useRealTimers();
+    store.close();
+  }
+}, 30_000);
+
+it('renews and persists deltas through short writer locks, then accepts cancellation under contention', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { store, dataDir, call } = await serve({
+    leaseMs: 1500, sweepMs: 60_000, providers: [{ id: 'mock', async *stream(_, signal) {
+      yield { type: 'delta', text: 'first.' };
+      await gate;
+      yield { type: 'delta', text: 'second.' };
+      yield { type: 'delta', text: 'third.' };
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      yield { type: 'done', text: 'late' };
+    } }],
+  });
+  const other = database(dataDir);
+  const renew = vi.spyOn(store, 'heartbeat');
+  const delta = vi.spyOn(store, 'delta');
+  const cancel = vi.spyOn(store, 'cancelRun');
+  const { threadId, input } = seed(store);
+  const run = store.startRun('first', input);
+  const chunks = () => store.events(threadId).flatMap(e => e.type === 'run.delta' ? [e.text] : []);
+  await expect.poll(chunks).toEqual(['first.']);
+  const original = other.prepare('SELECT expires_at FROM leases').get()!;
+  try {
+    other.exec('BEGIN IMMEDIATE');
+    await expect.poll(() => renew.mock.results.some(r => r.value instanceof WriterBusy)).toBe(true);
+    const start = performance.now();
+    release();
+    await delay(90);
+    expect(performance.now() - start).toBeLessThan(500);
+    expect(delta.mock.results.filter(r => r.value instanceof WriterBusy).length).toBeGreaterThan(0);
+    other.exec('ROLLBACK');
+    await expect.poll(chunks).toEqual(['first.', 'second.', 'third.']);
+    await expect.poll(() => Number(other.prepare('SELECT expires_at FROM leases').get()?.expires_at))
+      .toBeGreaterThan(Number(original.expires_at));
+    expect(renew.mock.calls.length).toBeLessThan(12);
+    expect(delta.mock.calls.length).toBeLessThanOrEqual(19);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'running', attempt: 1 });
+    other.exec('BEGIN IMMEDIATE');
+    const cancelled = call('cancelRun', { runId: run.id });
+    await expect.poll(() => cancel.mock.results.some(r => r.value instanceof WriterBusy)).toBe(true);
+    other.exec('ROLLBACK');
+    expect(await cancelled).toMatchObject({ status: 'cancelled', attempt: 1 });
+    expect(store.getThread(threadId).messages.map(m => m.role)).toEqual(['user']);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+  }
+});
+
+it('fences an attempt that loses its entire remaining lease to a writer', async () => {
+  let signal!: AbortSignal;
+  let finish!: () => void;
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  const { store, dataDir, close } = await serve({
+    leaseMs: 450, sweepMs: 60_000, providers: [{ id: 'mock', async *stream(_, abort) {
+      signal = abort;
+      await wait;
+      yield { type: 'done', text: 'stale' };
+    } }],
+  });
+  const other = database(dataDir);
+  const heartbeat = vi.spyOn(store, 'heartbeat');
+  const { input, threadId } = seed(store);
+  const run = store.startRun('first', input);
+  await expect.poll(() => signal?.aborted).toBe(false);
+  try {
+    other.exec('BEGIN IMMEDIATE');
+    await expect.poll(() => signal.aborted, { timeout: 2000 }).toBe(true);
+    expect(heartbeat.mock.results.filter(r => r.value instanceof WriterBusy).length).toBeGreaterThan(1);
+    expect(heartbeat.mock.calls.length).toBeLessThan(20);
+    other.exec('ROLLBACK');
+    const [stale] = heartbeat.mock.calls[0]!;
+    expect(() => store.complete(stale, 'stale')).toThrow(StaleLease);
+    store.reconcile();
+    const next = store.claim('next', run.id)!;
+    expect(() => store.delta(stale, 'stale')).toThrow(StaleLease);
+    expect(() => store.complete(stale, 'stale')).toThrow(StaleLease);
+    store.complete(next, 'current');
+    finish();
+    await delay(20);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'succeeded', attempt: 2, result: 'current' });
+    expect(JSON.stringify(store.events(threadId))).not.toContain('stale');
+    expect(other.prepare('SELECT * FROM crash_recoveries').all()).toEqual([]);
+  } finally {
+    if (other.isTransaction) other.exec('ROLLBACK');
+    await close();
+  }
+});
 
 it('keeps a valid attempt through a busy heartbeat but stops after lease expiry', async () => {
   class FastBusyStore extends RuntimeStore {

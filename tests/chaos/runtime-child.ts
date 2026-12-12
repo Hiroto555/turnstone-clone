@@ -57,6 +57,10 @@ process.once('message', async ({ dataDir, point, now }: Start) => {
     root = thread.runs.find(run => !run.parentRunId)!.id;
     // A live lease must be left untouched even on the first automatic sweep.
     const held = thread.runs.some(run => run.status === 'running');
+    // Advance the otherwise frozen test clock through a recovered attempt's persisted backoff.
+    if (!held) for (const run of thread.runs) {
+      if (run.status === 'queued' && run.attempt > 0) now = Math.max(now, run.availableAt);
+    }
     do {
       await setImmediate();
       if (held || store.getRun(root).status === 'succeeded') break;

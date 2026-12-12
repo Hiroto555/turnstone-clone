@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   DelegationInputSchema, DelegationSchema, IdSchema, LeaseSchema, RunSchema, canTransition, http,
   type ApiInput, type Delegation, type Lease, type Run, type RunStatus,
@@ -8,6 +9,18 @@ import { Services } from './services.js';
 
 export type Step = { stepKey: string; childBotId: string; prompt: string };
 
+const crashWindowMs = 5 * 60_000;
+
+function processExited(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    // A suspended owner (or one we cannot signal) is not evidence of a crash.
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
 export class StaleLease extends RuntimeError {
   constructor() {
     super('conflict');
@@ -16,12 +29,25 @@ export class StaleLease extends RuntimeError {
 
 export class RuntimeStore extends Services {
   readonly leaseMs: number;
+  private readonly generation = randomUUID();
 
   constructor(path: string, leaseMs = 30_000) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 3 || leaseMs > 2_147_483_647)
       throw new RangeError('invalid_lease');
     super(path);
     this.leaseMs = leaseMs;
+  }
+
+  override close() {
+    try {
+      // Even an already-expired attempt must not count against a clean shutdown.
+      if (this.generation && this.get('SELECT 1 FROM lease_processes WHERE generation=?', this.generation)) {
+        this.db.exec('PRAGMA busy_timeout=5000');
+        this.run('DELETE FROM lease_processes WHERE generation=?', this.generation);
+      }
+    } finally {
+      super.close();
+    }
   }
 
   private transition(run: Run, status: RunStatus, now: number, errorCode: string | null = null,
@@ -43,18 +69,24 @@ export class RuntimeStore extends Services {
 
   claim(owner: string, runId?: string): Lease | undefined {
     return this.transaction(now => {
-      const row = this.get(`SELECT id FROM runs r WHERE status='queued' AND available_at<=?
+      const row = this.get(`SELECT id, (SELECT count(*)>=2 OR coalesce(max(shared_exit),0)=1
+        FROM crash_recoveries c WHERE c.run_id=r.id AND c.recovered_at>? AND c.recovered_at<=?) isolated
+        FROM runs r WHERE status='queued' AND available_at<=?
         AND (? IS NULL OR r.id=?)
         AND (parent_run_id IS NULL OR EXISTS (
           SELECT 1 FROM delegations d JOIN runs p ON p.id=d.parent_run_id
           WHERE d.child_run_id=r.id AND d.resolved_at IS NULL AND p.status='waiting_for_child'))
         AND NOT EXISTS (SELECT 1 FROM delegations WHERE parent_run_id=r.id AND resolved_at IS NULL)
-        ORDER BY available_at,rowid LIMIT 1`, now, runId ?? null, runId ?? null);
+        ORDER BY available_at,rowid LIMIT 1`, now - crashWindowMs, now, now, runId ?? null, runId ?? null);
       if (!row) return;
+      // Replay shared failures and the last automatic attempt alone to avoid blaming bystanders.
+      if (this.get('SELECT 1 FROM lease_processes WHERE generation=? AND (isolated=1 OR ?=1)',
+        this.generation, row.isolated!)) return;
       const run = this.transition(this.getRun(String(row.id)), 'running', now);
       const lease = LeaseSchema.parse({ runId: run.id, owner, attempt: run.attempt,
         heartbeatAt: now, expiresAt: now + this.leaseMs });
       this.run('INSERT INTO leases VALUES (?,?,?,?,?)', run.id, owner, run.attempt, now, lease.expiresAt);
+      this.run('INSERT INTO lease_processes VALUES (?,?,?,?)', run.id, this.generation, process.pid, row.isolated!);
       return lease;
     });
   }
@@ -152,12 +184,36 @@ export class RuntimeStore extends Services {
       LIMIT 1`);
   }
 
+  private recover(run: Run, now: number) {
+    const source = this.get(`SELECT p.pid, p.generation, l.owner FROM leases l
+      JOIN lease_processes p ON p.run_id=l.run_id WHERE l.run_id=? AND l.attempt=?`, run.id, run.attempt);
+    if (!source || !processExited(Number(source.pid))) {
+      this.transition(run, 'queued', now);
+      return;
+    }
+
+    const generation = String(source.generation);
+    // Sibling leases can expire in different sweeps. Retain the evidence after the first recovery.
+    const shared = !!this.get('SELECT 1 FROM lease_processes WHERE generation=? AND run_id<>?', generation, run.id)
+      || !!this.get('SELECT 1 FROM crash_recoveries WHERE generation=? AND run_id<>?', generation, run.id);
+    const previous = this.get(`SELECT count(*) n FROM crash_recoveries
+      WHERE run_id=? AND recovered_at>? AND recovered_at<=?`, run.id, now - crashWindowMs, now);
+    const count = Number(previous!.n) + 1;
+    const quarantine = !shared && count >= 3;
+    this.run(`INSERT INTO crash_recoveries
+      (run_id,generation,owner,attempt,recovered_at,shared_exit,manual_resume_eligible)
+      VALUES (?,?,?,?,?,?,?)`, run.id, generation, String(source.owner), run.attempt, now,
+      Number(shared), Number(quarantine));
+    if (quarantine) this.transition(run, 'failed', now, 'poison_pill_quarantined');
+    else this.transition(run, 'queued', now, null, null, now + 500 * 2 ** Math.min(count - 1, 5));
+  }
+
   // The unresolved edge plus terminal child is the durable, unconsumed notification.
   reconcile() {
     return this.transaction(now => {
       const expired = this.db.prepare(`SELECT id FROM runs r LEFT JOIN leases l ON l.run_id=r.id
         WHERE status='running' AND (l.run_id IS NULL OR l.expires_at<=?) LIMIT 128`).all(now);
-      for (const row of expired) this.transition(this.getRun(String(row.id)), 'queued', now);
+      for (const row of expired) this.recover(this.getRun(String(row.id)), now);
       const ready = this.many(DelegationSchema, delegations + ` WHERE resolved_at IS NULL
         AND EXISTS (SELECT 1 FROM runs WHERE id=delegations.parent_run_id AND status='waiting_for_child')
         AND EXISTS (SELECT 1 FROM runs WHERE id=delegations.child_run_id
