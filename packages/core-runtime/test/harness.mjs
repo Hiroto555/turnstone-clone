@@ -14,7 +14,8 @@ process.on('message', async ({ dataDir, token, step, rootId, boundary, type }) =
       for (const event of events) {
         if (boundary === 'delegation' && event.type === 'delegation.created') process.kill(process.pid, 'SIGKILL');
         if (event.type !== 'run.status') continue;
-        if ((boundary === 'claim' && event.runId !== rootId && event.status === 'running') ||
+        if ((boundary === 'poison' && event.runId === rootId && event.status === 'running') ||
+            (boundary === 'claim' && event.runId !== rootId && event.status === 'running') ||
             (boundary === 'child' && event.runId !== rootId && event.status === 'succeeded') ||
             (boundary === 'final' && event.runId === rootId && event.status === 'succeeded')) {
           process.kill(process.pid, 'SIGKILL');

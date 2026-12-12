@@ -5,7 +5,7 @@ import {
   type ProviderRequest, type RoutineScheduler, type Run, type RuntimeEvent,
 } from '@turnstone/shared';
 import { ApprovalGate, type Approver } from './approval.js';
-import { mask } from './database.js';
+import { mask, retryBusy, WriterBusy, type WalSample } from './database.js';
 import type { DurableBrain } from './services.js';
 import { RuntimeStore, StaleLease, type Step } from './store.js';
 
@@ -20,6 +20,7 @@ export interface WorkerOptions {
   idleTimeoutMs?: number;
   concurrency?: number;
   onDiagnostic?: (code: 'storage' | 'scheduler' | 'provider' | 'orphan') => void;
+  onCheckpoint?: (sample: WalSample) => void;
 }
 
 const mock: Provider = {
@@ -89,6 +90,7 @@ export class Worker {
   private readonly stopping = new AbortController();
   private readonly unsubscribe: () => void;
   private readonly timer: NodeJS.Timeout;
+  private readonly maintenance: NodeJS.Timeout;
   private scheduled = false;
 
   constructor(private readonly store: RuntimeStore, private readonly options: WorkerOptions) {
@@ -97,9 +99,23 @@ export class Worker {
         throw new RangeError('invalid_worker_option');
     }
     this.scheduler = options.scheduler?.(store.routines);
-    this.store.reconcile();
+    try {
+      this.store.reconcile();
+    } catch (error) {
+      // A busy first sweep can wait for wake(); it must not spend a process restart.
+      if (!(error instanceof WriterBusy)) throw error;
+    }
     this.unsubscribe = store.onCommit(events => this.changed(events));
     this.timer = setInterval(() => this.tick(true), options.sweepMs ?? 1000);
+    store.manageCheckpoints(true);
+    this.maintenance = setInterval(() => {
+      try {
+        const sample = store.checkpoint();
+        if (sample) options.onCheckpoint?.(sample);
+      } catch {
+        options.onDiagnostic?.('storage');
+      }
+    }, 1000);
     this.wake();
   }
 
@@ -162,55 +178,74 @@ export class Worker {
     }
   }
 
-  private renew(lease: Lease) {
-    try {
-      this.store.heartbeat(lease);
-    } catch (error) {
-      // SQLITE_BUSY does not imply ownership changed. Never assume the extension succeeded.
-      if (!(error instanceof Error && 'errcode' in error && error.errcode === 5)) throw error;
-      this.store.check(lease);
-    }
+  private write<T>(operation: () => T, signal?: AbortSignal) {
+    return retryBusy(operation, Math.min(this.store.leaseMs / 2, 1000), signal);
   }
 
   private async supervise(lease: Lease, abort: AbortController) {
     const { signal } = abort;
     if (signal.aborted) {
-      if (signal.reason === 'shutdown') this.store.retry(lease);
+      if (signal.reason === 'shutdown') await this.write(() => this.store.retry(lease));
       return;
     }
-    const heartbeat = setInterval(() => {
+    const interval = Math.floor(this.store.leaseMs / 3);
+    let retry: NodeJS.Timeout | undefined;
+    let retries = 0;
+    const renew = () => {
+      clearTimeout(retry);
+      if (signal.aborted) return;
       try {
-        this.renew(lease);
-      } catch {
+        this.store.heartbeat(lease);
+      } catch (error) {
+        if (error instanceof WriterBusy) {
+          try {
+            this.store.check(lease);
+            if (retries < 8) {
+              const wait = Math.min(500, 25 * 2 ** retries++) * (0.5 + Math.random());
+              retry = setTimeout(renew, Math.min(interval, wait));
+            }
+            return;
+          } catch {
+            // An unconfirmed or expired lease is not safe to extend.
+          }
+        }
         abort.abort('lease_lost');
       }
-    }, Math.floor(this.store.leaseMs / 3));
+    };
+    const heartbeat = setInterval(() => {
+      retries = 0;
+      renew();
+    }, interval);
     const timeout = () => abort.abort('timeout');
     const deadline = setTimeout(timeout, this.options.requestTimeoutMs ?? 600_000);
     const idle = setTimeout(timeout, this.options.idleTimeoutMs ?? 120_000);
     const stopped = new Promise<undefined>(resolve => signal.addEventListener('abort', () => resolve(undefined), { once: true }));
     try {
       const terminal = await Promise.race([stopped, this.execute(lease, signal, () => idle.refresh())]);
-      if (signal.aborted) {
-        if (signal.reason === 'timeout') this.store.fail(lease, 'timeout');
-        if (signal.reason === 'shutdown') this.store.retry(lease);
-        return;
-      }
+      signal.throwIfAborted();
       if (!terminal) return; // The delegation transaction released this attempt.
       if (terminal.type === 'done') {
-        this.store.complete(lease, terminal.text);
+        await this.write(() => this.store.complete(lease, terminal.text), signal);
       } else if (['rate_limit', 'unavailable', 'timeout'].includes(terminal.code) && lease.attempt < 3) {
         const backoff = (0.5 + Math.random()) * 500 * 2 ** (lease.attempt - 1);
-        this.store.retry(lease, Math.max(Math.ceil(backoff), Math.min(MAX_RETRY_AFTER_MS, terminal.retryAfterMs ?? 0)));
+        const delay = Math.max(Math.ceil(backoff), Math.min(MAX_RETRY_AFTER_MS, terminal.retryAfterMs ?? 0));
+        await this.write(() => this.store.retry(lease, delay), signal);
       } else {
-        this.store.fail(lease, terminal.code);
+        await this.write(() => this.store.fail(lease, terminal.code), signal);
       }
     } catch (error) {
       if (error instanceof StaleLease) return;
+      if (error instanceof WriterBusy) throw error;
+      if (signal.aborted) {
+        if (signal.reason === 'timeout') await this.write(() => this.store.fail(lease, 'timeout'));
+        if (signal.reason === 'shutdown') await this.write(() => this.store.retry(lease));
+        return;
+      }
       if ((error as NodeJS.ErrnoException)?.code === 'ERR_SQLITE_ERROR') throw error;
       this.options.onDiagnostic?.('provider');
-      this.store.fail(lease, 'invalid_response');
+      await this.write(() => this.store.fail(lease, 'invalid_response'), signal);
     } finally {
+      clearTimeout(retry);
       clearInterval(heartbeat);
       clearTimeout(deadline);
       clearTimeout(idle);
@@ -226,7 +261,7 @@ export class Worker {
     if (!children.length) {
       const step = routine ?? (run.parentRunId ? undefined : this.options.delegate?.(run));
       if (step) {
-        this.store.delegate(lease, step);
+        await this.write(() => this.store.delegate(lease, step), signal);
         return;
       }
     }
@@ -259,7 +294,7 @@ export class Worker {
       gate.decide(gate.request.id, await this.options.approve(gate.request, signal));
       if (!gate.consume(input)) {
         signal.throwIfAborted();
-        this.store.fail(lease, 'approval_denied');
+        await this.write(() => this.store.fail(lease, 'approval_denied'), signal);
         return;
       }
     }
@@ -278,7 +313,7 @@ export class Worker {
         length += event.text.length;
         if (length > 1_048_576) throw new Error('oversized_response');
         const text = buffer.push(event.text);
-        if (text) this.store.delta(lease, text);
+        if (text) await this.write(() => this.store.delta(lease, text), signal);
         if (event.text) progress();
       } else {
         if (event.type === 'done' && event.text.length > 1_048_576) throw new Error('oversized_response');
@@ -287,7 +322,7 @@ export class Worker {
     }
     signal.throwIfAborted();
     const tail = buffer.flush();
-    if (terminal?.type === 'done' && tail) this.store.delta(lease, tail);
+    if (terminal?.type === 'done' && tail) await this.write(() => this.store.delta(lease, tail), signal);
     return terminal ?? { type: 'error', code: 'invalid_response' };
   }
 
@@ -295,6 +330,8 @@ export class Worker {
     this.stopping.abort();
     this.unsubscribe();
     clearInterval(this.timer);
+    clearInterval(this.maintenance);
+    this.store.manageCheckpoints(false);
     for (const task of this.active) task.abort.abort('shutdown');
     await Promise.all(Array.from(this.active, task => task.finished));
     await Promise.all([

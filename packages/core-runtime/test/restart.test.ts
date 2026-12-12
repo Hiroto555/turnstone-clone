@@ -40,6 +40,46 @@ it('boots and shuts down the compiled private IPC entry without credentials in a
   expect(await proc.exit).toEqual([0, null]);
 });
 
+it.each(['root', 'child'])('quarantines a %s after three SIGKILLs without suppressing healthy work', async kind => {
+  const dataDir = profile();
+  const store = new RuntimeStore(join(dataDir, 'runtime.sqlite'));
+  const { threadId, input, step } = seed(store);
+  const rootId = store.startRun('poison', input).id;
+  const poison = kind === 'root' ? rootId : store.delegate(store.claim('parent')!, step).id;
+  const healthy = store.startRun('healthy', { threadId, prompt: 'healthy' }).id;
+  store.close();
+  const db = database(dataDir);
+  const init = { dataDir, rootId: poison };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const proc = await launch({ ...init, boundary: 'poison' });
+    expect(await proc.exit).toEqual([null, 'SIGKILL']);
+    expect(db.prepare('SELECT status,attempt FROM runs WHERE id=?').get(poison))
+      .toEqual({ status: 'running', attempt });
+    expect(db.prepare('SELECT count(*) n FROM crash_recoveries WHERE run_id=?').get(poison))
+      .toEqual({ n: attempt - 1 });
+  }
+  for (let boot = 0; boot < 2; boot++) {
+    const proc = await launch(init);
+    await expect.poll(async () => (await proc.call('getRun', { runId: poison })).status).toBe('failed');
+    const view = await proc.call('getThread', { threadId });
+    expect(view.runs.find(r => r.id === poison)).toMatchObject({
+      status: 'failed', attempt: 3, errorCode: 'poison_pill_quarantined',
+    });
+    expect(view.runs.find(r => r.id === healthy)).toMatchObject({ status: 'succeeded', attempt: 1 });
+    expect(view.messages.filter(m => m.role === 'assistant')).toMatchObject([{ runId: healthy, content: 'healthy' }]);
+    if (kind === 'child') {
+      expect(view.runs[0]).toMatchObject({ id: rootId, status: 'failed', errorCode: 'child_failed' });
+      expect(view.delegations[0]?.resolvedAt).toEqual(expect.any(Number));
+      expect(db.prepare("SELECT count(*) n FROM events WHERE type='delegation.resolved'").get()).toEqual({ n: 1 });
+    }
+    proc.child.send({ type: 'stop' });
+    expect(await proc.exit).toEqual([0, null]);
+  }
+  expect(db.prepare('SELECT attempt,manual_resume_eligible FROM crash_recoveries ORDER BY attempt').all())
+    .toEqual([1, 2, 3].map(attempt => ({ attempt, manual_resume_eligible: Number(attempt === 3) })));
+  expect(db.prepare('SELECT * FROM leases').all()).toEqual([]);
+}, 20_000);
+
 it.each(['delegation', 'claim', 'child', 'final'])(
   'recovers after real SIGKILL at %s commit without new input or duplicate delivery',
   async boundary => {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import {
   IdempotencyKeySchema, http, idempotencyHeader, sse, type ApiError, type Operation,
 } from '@turnstone/shared';
-import { RuntimeError } from './database.js';
+import { retryBusy, RuntimeError } from './database.js';
 import { subscribe } from './events.js';
 import type { DurableBrain } from './services.js';
 import { RuntimeStore } from './store.js';
@@ -111,7 +111,8 @@ async function route(req: IncomingMessage, response: ServerResponse, expected: B
   const post = req.method === 'POST';
   const key = post ? parse(IdempotencyKeySchema, req.headers[idempotencyHeader.toLowerCase()]) : '';
   const raw = post ? await body(req) : query;
-  const output = await dispatch(store, options.brain, op, raw, key);
+  const execute = () => dispatch(store, options.brain, op, raw, key);
+  const output = post && op !== 'commitBrain' ? await retryBusy(execute, 1000) : await execute();
   if (op === 'createRoutine' || op === 'setRoutineEnabled') worker.wake();
   json(response, 200, http[op].output.parse(output));
 }

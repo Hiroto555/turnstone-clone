@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   IdempotencyKeySchema, RuntimeEventSchema, type ApiError, type RuntimeEvent,
 } from '@turnstone/shared';
@@ -13,6 +14,33 @@ export class RuntimeError extends Error {
   constructor(readonly code: ApiError['code']) {
     super(code);
   }
+}
+
+// Only failed writer admission can be retried. Never replay an operation or COMMIT.
+export class WriterBusy extends Error {}
+
+export async function retryBusy<T>(write: () => T, budgetMs: number, signal?: AbortSignal) {
+  const deadline = performance.now() + budgetMs;
+  for (let retry = 0; ; retry++) {
+    signal?.throwIfAborted();
+    try {
+      return write();
+    } catch (error) {
+      if (!(error instanceof WriterBusy) || retry >= 16) throw error;
+      const wait = Math.ceil((0.5 + Math.random()) * Math.min(80, 5 * 2 ** retry));
+      if (performance.now() + wait >= deadline) throw error;
+      await delay(wait, undefined, { signal });
+      if (performance.now() >= deadline) throw error;
+    }
+  }
+}
+
+export interface WalSample {
+  log: number;
+  checkpointed: number;
+  lag: number | null;
+  stalledMs: number;
+  busy: boolean;
 }
 
 export function hash(input: unknown): string {
@@ -33,13 +61,19 @@ export class Ledger {
   protected readonly db: DatabaseSync;
   private pending: RuntimeEvent[] = [];
   private readonly listeners = new Set<(events: RuntimeEvent[]) => void>();
+  private nextCheckpoint = 0;
+  private checkpointDelay = 1000;
+  private stalledSince: number | undefined;
+  private lastCheckpointed = 0;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000');
       const version = this.get('PRAGMA user_version')?.user_version;
-      if (version === 0 && !this.get('SELECT 1 FROM sqlite_schema LIMIT 1')) {
+      if ((version === 0 && !this.get('SELECT 1 FROM sqlite_schema LIMIT 1')) ||
+        (version === 1 && !this.get("SELECT 1 FROM sqlite_schema WHERE name='crash_recoveries'"))) {
+        // The canonical DDL is transactional and additive on earlier v1 profiles.
         this.db.exec(readSchema());
       } else if (version !== 1) {
         throw new Error('unsupported_schema');
@@ -49,6 +83,8 @@ export class Ledger {
       this.db.exec('PRAGMA synchronous=FULL');
       // SQLite appends rowid to the index, allowing a backwards bounded resume on existing v1 profiles.
       this.db.exec("CREATE INDEX IF NOT EXISTS recent_replies ON messages(thread_id) WHERE role='assistant'");
+      // DatabaseSync blocks the entire event loop, including other runs' heartbeats.
+      this.db.exec('PRAGMA busy_timeout=5');
     } catch (error) {
       this.close();
       throw error;
@@ -58,6 +94,30 @@ export class Ledger {
   close() {
     this.listeners.clear();
     this.db.close();
+  }
+
+  manageCheckpoints(enabled: boolean) {
+    // SQLite's default auto-checkpoint retries on every commit above its threshold.
+    this.db.exec(enabled ? 'PRAGMA wal_autocheckpoint=0' : 'PRAGMA wal_autocheckpoint=1000');
+  }
+
+  checkpoint(): WalSample | undefined {
+    const now = performance.now();
+    if (now < this.nextCheckpoint) return;
+    const row = this.get('PRAGMA wal_checkpoint(PASSIVE)')!;
+    const log = Number(row.log);
+    const checkpointed = Number(row.checkpointed);
+    const lag = log < 0 || checkpointed < 0 ? null : log - checkpointed;
+    if (lag === 0 || (lag !== null && checkpointed !== this.lastCheckpointed)) {
+      this.checkpointDelay = 1000;
+      this.stalledSince = lag === 0 ? undefined : now;
+    } else {
+      this.stalledSince ??= now;
+      this.checkpointDelay = Math.min(30_000, this.checkpointDelay * 2);
+    }
+    if (lag !== null) this.lastCheckpointed = checkpointed;
+    this.nextCheckpoint = now + this.checkpointDelay;
+    return { log, checkpointed, lag, stalledMs: now - (this.stalledSince ?? now), busy: !!row.busy };
   }
 
   onCommit(listener: (events: RuntimeEvent[]) => void) {
@@ -88,7 +148,13 @@ export class Ledger {
   }
 
   protected transaction<T>(operation: (now: number) => T, readOnly = false): T {
-    this.db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    try {
+      this.db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    } catch (error) {
+      if (!readOnly && (error as { errcode?: number }).errcode === 5)
+        throw new WriterBusy('writer_busy', { cause: error });
+      throw error;
+    }
     this.pending = [];
     let result: T;
     try {

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { RuntimeStore, StaleLease } from '../src/index.js';
@@ -74,6 +75,70 @@ it('refuses newer or nonempty unversioned DBs without migrating them', () => {
     expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: version });
     expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([{ name: 'unexpected' }]);
   }
+});
+
+it('upgrades a v1 profile without charging legacy leases, clean exits or suspended owners', () => {
+  const dir = profile();
+  const path = join(dir, 'runtime.sqlite');
+  const original = new RuntimeStore(path);
+  const run = original.startRun('first', seed(original).input);
+  original.claim('legacy');
+  original.close();
+  const db = database(dir);
+  db.exec('DROP TABLE lease_processes; DROP TABLE crash_recoveries');
+  const store = new RuntimeStore(path);
+  onTestFinished(() => store.close());
+  for (const state of ['legacy', 'paused', 'graceful']) {
+    if (state !== 'legacy') {
+      const owner = new RuntimeStore(path);
+      expect(owner.claim(state)?.runId).toBe(run.id);
+      if (state === 'paused') onTestFinished(() => owner.close());
+      else {
+        owner.close();
+        expect(db.prepare('SELECT * FROM lease_processes').all()).toEqual([]);
+      }
+    }
+    db.exec('UPDATE leases SET heartbeat_at=0, expires_at=1');
+    expect(store.reconcile().recovered).toBe(1);
+    expect(store.reconcile().recovered).toBe(0);
+    expect(store.getRun(run.id).status).toBe('queued');
+  }
+  expect(db.prepare('SELECT * FROM crash_recoveries').all()).toEqual([]);
+  expect(store.complete(store.claim('next')!, 'ok').status).toBe('succeeded');
+});
+
+it('counts each dead generation once in a sliding five-minute window and enforces backoff', () => {
+  class Clock extends RuntimeStore {
+    time = 1000;
+    protected override now() { return this.time; }
+  }
+  const dir = profile();
+  const store = new Clock(join(dir, 'runtime.sqlite'), 100);
+  onTestFinished(() => store.close());
+  const db = database(dir);
+  const run = store.startRun('first', seed(store).input);
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  function crash(at: number, count: number) {
+    const lease = store.claim('worker')!;
+    db.prepare('UPDATE lease_processes SET generation=?,pid=?').run('generation-' + lease.attempt, dead);
+    store.time = at;
+    expect(store.reconcile().recovered).toBe(1);
+    expect(store.reconcile().recovered).toBe(0);
+    expect(db.prepare('SELECT count(*) n FROM crash_recoveries').get()).toEqual({ n: lease.attempt });
+    if (count === 3) return;
+    const due = at + 500 * 2 ** (count - 1);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'queued', availableAt: due });
+    store.time = due - 1;
+    expect(store.claim('early')).toBeUndefined();
+    store.time = due;
+  }
+  crash(1100, 1);
+  crash(200_000, 2);
+  crash(302_000, 2);
+  crash(304_000, 3);
+  expect(store.getRun(run.id)).toMatchObject({ status: 'failed', errorCode: 'poison_pill_quarantined' });
+  store.time += 600_000;
+  expect(store.claim('late')).toBeUndefined();
 });
 
 it('fences every write by generation, owner and expiry, even on reuse of a worker ID', () => {
