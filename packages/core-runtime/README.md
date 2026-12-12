@@ -47,11 +47,46 @@ await runtime.close();
   単一配信の対象は SQLite の最終メッセージであり、外部モデルの呼出回数ではない。
 - `approve(request, signal)` を注入すると、親・子・再試行ごとのモデル呼出前に
   明示的な許可が必要になる。保存済みの予定は実行条件であり、操作承認ではない。
-  この Core には外部書込ツールも、モデルからの承認経路もない。
+  MCP 書き込みの承認はモデルの許可とは独立している。
 - `createCliProvider` は信頼済みの POSIX アダプター専用。stdin に ProviderRequest を
   JSON 1行で渡し、stdout で ProviderEvent を1行ずつ受け取る。標準エラーは保存しない。
   子孫を専用プロセスグループから離脱させない。Linux の PID 1 には init が必要。
   Core 自体の強制終了時は OS のプロセス監督も併用する。再起動後に古い PID を使って終了しない。
+
+## MCP 外部書き込みと復旧
+
+既定では無効。信頼済みホストが `@turnstone/providers` の `registerMcpWrites` で
+接続先と公開フィールド、承認経路、実行計画を登録する。
+
+```ts
+const runtime = await startRuntime({
+  dataDir, token,
+  mcp: registerMcpWrites({
+    target: 'calendar', account: 'work', version: 'v1',
+    transport: { kind: 'http', endpoint, token: getCredential },
+    tools: [{ name: 'schedule', kind: 'external-write', input: { day: 'integer' } }],
+    knownSecrets, approve: askForWriteApproval,
+  }, run => plans.get(run.id)), // { tool: 'schedule', arguments: { day: 12 } } または undefined
+});
+
+const pending = runtime.store.listUncertainOperations();
+const row = runtime.store.getOperation(id);
+await runtime.store.reconcileOperation(id, lookupExternalStatus);
+```
+
+- 計画は再起動しても同じ run に同じ操作を割り当てる。通常のモデル呼び出しの代わりに、
+  委任しない run ごとに固定の 1 枠を使う。Routine とその子、合流後の要約は対象外。
+  モデルの出力を計画や承認に使わない。`McpSandbox` がその試行・入力専用の許可を要求する。
+- `runtime.sqlite`（WAL / FULL）の `external_operations` に保存するのは公開 ID、
+  入力ハッシュ、状態、公開受領参照、試行番号、時刻のみ。資格情報や引数、応答本文は保存しない。
+  `knownSecrets` は照会時も含め、ホストが保持する秘密を返すこと。
+- 送信権を確保した試行の所有者が消失、失効、取消となった場合、未確定の送信は
+  `uncertain` とし、再送せず run は `delivery_uncertain` で失敗する（取消は取消のまま）。
+  起動時に MCP が未登録でも復旧する。別の有効な試行は回収しない。
+- 照会はホスト専用の読み取り処理。元の run が実行中なら `conflict` となるので、終了後に照会する。
+  受理を確認した場合だけ
+  `{state:'confirmed', externalRef}`、効果なしと確定した場合だけ `{state:'failed'}`、
+  それ以外は `{state:'uncertain'}` を返す。照会だけでは run を再開しない。
 
 ## 検証
 
