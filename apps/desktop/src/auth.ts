@@ -1,0 +1,174 @@
+import type { AuthStatus, GitHubReader, PullRequest, ProviderRequest, Provider as Model } from '@turnstone/shared';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import type { SafeStorage } from 'electron';
+import { packages } from './supervisor.js';
+
+type Provider = AuthStatus['provider'];
+type Key = Exclude<Provider, 'chatgpt'>;
+
+export class Vault {
+  constructor(
+    private readonly directory: string,
+    private readonly storage: SafeStorage,
+    private readonly platform = process.platform,
+  ) {}
+
+  private file(provider: Key) {
+    if (!this.storage.isEncryptionAvailable() ||
+        (this.platform === 'linux' && !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6']
+          .includes(this.storage.getSelectedStorageBackend()))) throw new Error('Unavailable');
+    return join(this.directory, provider + '.bin');
+  }
+
+  read(provider: Key) {
+    const file = this.file(provider);
+    let encrypted;
+    try {
+      encrypted = readFileSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    return this.storage.decryptString(encrypted);
+  }
+
+  write(provider: Key, value: string) {
+    this.read(provider); // A locked or damaged record must never be silently replaced.
+    const file = this.file(provider);
+    const encrypted = this.storage.encryptString(value);
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const temp = file + '.' + randomUUID();
+    try {
+      writeFileSync(temp, encrypted, { mode: 0o600, flag: 'wx', flush: true });
+      renameSync(temp, file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  }
+
+  remove(provider: Key) {
+    rmSync(this.file(provider), { force: true });
+  }
+}
+
+interface Codex {
+  stream?: Model['stream'];
+  status(): Promise<AuthStatus>;
+  signIn(signal: AbortSignal): Promise<AuthStatus>;
+  signOut(): Promise<AuthStatus>;
+}
+interface Adapters {
+  OpenAIProvider?: new (config: { apiKey(): Promise<string | null> }) => Model;
+  CodexProvider: new (config: {
+    codexHome: string; openExternal: (url: string) => Promise<void>;
+  }) => Codex;
+  GitHubPullRequestReader: new (config: { token(): Promise<string | null> }) => GitHubReader;
+}
+interface Native {
+  confirm(provider: Key): Promise<boolean>;
+  readText(): Promise<string>;
+  clear(): void;
+  openExternal(url: string): Promise<void>;
+}
+
+export class Auth {
+  private codex?: Codex;
+  private github?: GitHubReader;
+  private readonly pending = new Map<Provider, AbortController>();
+
+  constructor(
+    private readonly vault: Vault,
+    private readonly home: string,
+    private readonly native: Native,
+    private readonly load: () => Promise<Adapters> = () =>
+      import(pathToFileURL(join(packages, 'providers/dist/index.js')).href),
+  ) {}
+
+  private async client() {
+    const { CodexProvider } = await this.load();
+    mkdirSync(this.home, { recursive: true, mode: 0o700 });
+    return this.codex ??= new CodexProvider({
+      codexHome: this.home,
+      openExternal: async value => {
+        const url = new URL(value);
+        if (url.origin !== 'https://auth.openai.com' || url.username || url.password ||
+            url.pathname !== '/oauth/authorize') throw new Error('Invalid login');
+        await this.native.openExternal(url.href);
+      },
+    });
+  }
+
+  async status(provider: Provider): Promise<AuthStatus> {
+    try {
+      if (provider === 'chatgpt') return await (await this.client()).status();
+      return { provider, status: this.vault.read(provider) ? 'ready' : 'signed_out' };
+    } catch {
+      return { provider, status: 'unavailable' };
+    }
+  }
+
+  async signIn(provider: Provider): Promise<AuthStatus> {
+    if (this.pending.has(provider)) throw new Error('Busy');
+    const request = new AbortController();
+    this.pending.set(provider, request);
+    try {
+      if (provider === 'chatgpt') {
+        const client = await this.client();
+        request.signal.throwIfAborted();
+        const result = await client.signIn(request.signal);
+        request.signal.throwIfAborted();
+        return result;
+      }
+      this.vault.read(provider);
+      if (!await this.native.confirm(provider)) return this.status(provider);
+      request.signal.throwIfAborted();
+      const key = (await this.native.readText()).trim();
+      request.signal.throwIfAborted();
+      const pattern = provider === 'openai' ? /^sk-[\w-]{12,500}$/ : /^(github_pat_|ghp_)[\w-]{12,500}$/;
+      if (!pattern.test(key)) throw new Error('Invalid key');
+      this.vault.write(provider, key);
+      if ((await this.native.readText().catch(() => '')).trim() === key) this.native.clear();
+      return { provider, status: 'ready' };
+    } finally {
+      this.pending.delete(provider);
+    }
+  }
+
+  async signOut(provider: Provider): Promise<AuthStatus> {
+    this.pending.get(provider)?.abort();
+    if (provider === 'chatgpt') return (await this.client()).signOut();
+    this.vault.remove(provider);
+    return { provider, status: 'signed_out' };
+  }
+
+  dispose() {
+    for (const pending of this.pending.values()) pending.abort();
+  }
+
+  async *stream(provider: 'openai' | 'chatgpt', input: ProviderRequest, signal: AbortSignal) {
+    if (provider === 'chatgpt') {
+      const client = await this.client();
+      if (!client.stream) throw new Error('Unavailable');
+      yield* client.stream(input, signal);
+    } else {
+      const { OpenAIProvider } = await this.load();
+      if (!OpenAIProvider) throw new Error('Unavailable');
+      const client = new OpenAIProvider({ apiKey: async () => this.vault.read('openai') });
+      yield* client.stream(input, signal);
+    }
+  }
+
+  async listPullRequests(repository: string, signal = AbortSignal.timeout(30_000)) {
+    const { GitHubPullRequestReader } = await this.load();
+    const reader = this.github ??= new GitHubPullRequestReader({ token: async () => this.vault.read('github') });
+    const pulls: PullRequest[] = [];
+    for await (const pr of reader.listOpen(repository, signal)) {
+      if (pulls.length === 1000 || pr.repository !== repository) throw new Error('Invalid list');
+      pulls.push({ ...pr, body: '' });
+    }
+    return pulls;
+  }
+}

@@ -1,15 +1,17 @@
-import { app, BrowserWindow, ipcMain, session } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, session, shell } from 'electron';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { DesktopInfo } from '@turnstone/shared';
+import { Auth, Vault } from './auth.js';
+import { register } from './ipc.js';
+import { Supervisor } from './supervisor.js';
 
 const page = join(import.meta.dirname, 'renderer', 'index.html');
 let window: BrowserWindow | null = null;
 
-async function openWindow() {
+async function openWindow(disconnect: () => void) {
   window = new BrowserWindow({
-    width: 1080,
-    height: 720,
+    width: 1260, height: 820, minWidth: 680, minHeight: 540,
+    backgroundColor: '#f7f8f6',
     webPreferences: {
       preload: join(import.meta.dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -20,26 +22,68 @@ async function openWindow() {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
-  window.on('closed', () => { window = null; });
+  window.webContents.on('will-frame-navigate', event => event.preventDefault());
+  window.webContents.on('did-start-navigation', disconnect);
+  window.webContents.on('render-process-gone', disconnect);
+  window.on('closed', () => { disconnect(); window = null; });
   await window.loadFile(page);
 }
 
-// Electron emits ready only after the ESM entry point finishes evaluating.
-app.whenReady().then(() => {
+function startup() {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
-  ipcMain.handle('turnstone:info', (event): DesktopInfo => {
-    if (!window || event.sender !== window.webContents ||
-        event.senderFrame !== window.webContents.mainFrame ||
-        event.senderFrame.url !== pathToFileURL(page).href) {
-      throw new Error('Forbidden');
-    }
-    return { version: app.getVersion() };
+  const home = app.getPath('userData');
+  const auth = new Auth(new Vault(join(home, 'vault'), safeStorage), join(home, 'codex'), {
+    async confirm(provider) {
+      if (!window) return false;
+      const result = await dialog.showMessageBox(window, {
+        type: 'question', buttons: ['キャンセル', '取り込む'], defaultId: 0, cancelId: 0,
+        message: (provider === 'openai' ? 'OpenAI API キー' : 'GitHub トークン') +
+          'をクリップボードから取り込みますか？',
+        detail: 'OS の暗号化機能で保存し、取り込んだ値をクリップボードから消去します。',
+      });
+      return result.response === 1;
+    },
+    readText: () => clipboard.readText(), clear: () => clipboard.clear(),
+    openExternal: url => shell.openExternal(url),
   });
-  app.on('activate', () => { if (!window) void openWindow(); });
+  const core = new Supervisor(join(home, 'runtime'), {
+    stream: auth.stream.bind(auth),
+    listPullRequests: auth.listPullRequests.bind(auth),
+    async approve({ provider, runId, attempt }, signal) {
+      if (!window || window.isDestroyed() || signal.aborted) return false;
+      const result = await dialog.showMessageBox(window, {
+        signal, type: 'question', buttons: ['拒否', 'この 1 回だけ許可'], defaultId: 0, cancelId: 0,
+        message: (provider === 'openai' ? 'OpenAI API' : 'ChatGPT') + ' に送信しますか？',
+        detail: 'Bot の指示、会話、共有・個別の Brain、調査対象のデータが含まれる場合があります。' +
+          '\n実行 ' + runId + ' · 試行 ' + attempt,
+      });
+      return result.response === 1 && !signal.aborted;
+    },
+  });
+  const stopStreams = register(ipcMain, () => window?.webContents, pathToFileURL(page).href, {
+    version: app.getVersion(), coreState: () => core.status(), endpoint: core.current, retryCore: () => core.retryNow(),
+    status: id => auth.status(id), signIn: id => auth.signIn(id), signOut: id => auth.signOut(id),
+    listPullRequests: repo => auth.listPullRequests(repo),
+  });
+  const disconnect = () => { stopStreams(); auth.dispose(); };
+  let stopping = false;
+  app.on('before-quit', event => {
+    event.preventDefault();
+    if (stopping) return;
+    stopping = true;
+    disconnect();
+    void core.stop().finally(() => app.exit());
+  });
+  app.on('activate', () => { if (!window) void openWindow(disconnect); });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-  return openWindow();
-}).catch(() => {
+  core.start();
+  return openWindow(disconnect);
+}
+
+// Electron emits ready only after the ESM entry point finishes evaluating.
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(startup).catch(() => {
   console.error('Desktop startup failed');
   app.exit(1);
 });
