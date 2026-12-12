@@ -58,6 +58,23 @@ it.each([
   if (mode === 'expired') expect((await provider.status()).status).toBe('reauth_required');
 });
 
+it('drains an aborted CLI before runtime shutdown resolves', async () => {
+  const { options, provider } = await fixture('pause');
+  const c = new AbortController();
+  const stream = provider.stream({
+    runId: 'r', model: 'chosen', messages: [{ role: 'user', content: 'prompt' }],
+  }, c.signal);
+  expect((await stream.next()).value).toEqual({ type: 'delta', text: 'partial' });
+  const pid = Number(await readFile(join(options.codexHome, 'pid'), 'utf8'));
+  c.abort();
+  try {
+    await provider.drain();
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally {
+    await stream.return(undefined);
+  }
+});
+
 it('kills the whole owner even while the caller is paused after a delta', async () => {
   const { options, provider } = await fixture('pause');
   const c = new AbortController();

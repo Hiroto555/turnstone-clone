@@ -10,7 +10,7 @@ import { RuntimeError } from './database.js';
 import { subscribe } from './events.js';
 import type { DurableBrain } from './services.js';
 import { RuntimeStore } from './store.js';
-import { Worker, type WorkerOptions } from './worker.js';
+import { waitForCleanup, Worker, type WorkerOptions } from './worker.js';
 
 export interface RuntimeOptions extends WorkerOptions {
   dataDir: string;
@@ -123,13 +123,16 @@ export async function startRuntime(options: RuntimeOptions) {
     store.close();
     throw error;
   }
+  const pending = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (req, response) => {
-    void route(req, response, expected, store, options, worker).catch(error => {
-      if (response.headersSent) return response.destroy();
+    const request = route(req, response, expected, store, options, worker).catch(error => {
+      if (response.destroyed) return;
+      if (response.headersSent) return void response.destroy();
       const code = error instanceof RuntimeError ? error.code : 'internal';
       if (!req.complete) response.setHeader('Connection', 'close');
       json(response, status[code], { code });
-    });
+    }).finally(() => pending.delete(request));
+    pending.add(request);
   });
   server.maxConnections = 128;
   let closing: Promise<void> | undefined;
@@ -137,7 +140,10 @@ export async function startRuntime(options: RuntimeOptions) {
     server.close();
     server.closeAllConnections();
     try {
-      await worker.close();
+      await Promise.all([
+        worker.close(),
+        waitForCleanup(Promise.allSettled(pending), () => options.onDiagnostic?.('storage')),
+      ]);
     } finally {
       store.close();
     }

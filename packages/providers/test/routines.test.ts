@@ -64,6 +64,18 @@ it('submits only the fresh target after restart, independent of previous questio
   expect(JSON.parse(prompt.split('\n')[1]!)).toMatchObject({ number: 2, truncated: true });
 });
 
+it('persists the full delay from a late 429, not the start of the scan', async () => {
+  const store = new Store();
+  let elapsed = 0;
+  const fetch = async () => {
+    elapsed = 35_000;
+    return new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
+  };
+  const scheduler = new PullRequestScheduler(new GitHubPullRequestReader({ fetch }), store, () => elapsed);
+  await expect(scheduler.tick(1000, signal)).rejects.toMatchObject({ code: 'rate_limit' });
+  expect(store.rows[0]?.nextRunAt).toBe(156_000);
+});
+
 it('persists 429 deferral on page two without committing success, then recovers only missing items', async () => {
   const store = new Store();
   const row = (number: number) => ({
@@ -74,7 +86,8 @@ it('persists 429 deferral on page two without committing success, then recovers 
   const fetch = vi.fn().mockResolvedValueOnce(page())
     .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '120' } }))
     .mockResolvedValueOnce(page()).mockResolvedValueOnce(Response.json([row(2)]));
-  const tick = (now: number) => new PullRequestScheduler(new GitHubPullRequestReader({ fetch }), store).tick(now, signal);
+  const tick = (now: number) => new PullRequestScheduler(new GitHubPullRequestReader({ fetch }), store, () => now)
+    .tick(now, signal);
   await expect(tick(0)).rejects.toMatchObject({ code: 'rate_limit' });
   expect(store.rows[0]).toMatchObject({ lastSuccessAt: null, nextRunAt: 120_000 });
   expect(store.items.size).toBe(1);

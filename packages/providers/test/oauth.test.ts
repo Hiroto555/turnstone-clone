@@ -97,6 +97,18 @@ it.each(['lost_response', 'failed_save', 'timeout', '503'])('does not replay aft
   expect((await restarted.access('a')).accessToken).toBe('new-a');
 });
 
+it('bounds backoff for an explicitly unprocessed retry without overflowing the timestamp', async () => {
+  const store = new Vault();
+  let now = 1;
+  const owner = new OAuthOwner(store, async () => ({
+    status: 'not_processed', retryAfterMs: Number.MAX_SAFE_INTEGER,
+  }), () => now);
+  await owner.signIn('a', original);
+  now = 100;
+  await expect(owner.access('a')).rejects.toMatchObject({ code: 'retry_later', retryAfterMs: 86_400_000 });
+  expect(store.grants.get('a')).toMatchObject({ state: 'ready', retryAt: 86_400_100 });
+});
+
 it('retries only an explicitly unprocessed grant after the backoff; invalid_grant requires login', async () => {
   let now = 1;
   const store = new Vault();

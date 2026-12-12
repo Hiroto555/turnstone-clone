@@ -3,7 +3,7 @@ import {
   closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync,
 } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { BrainScopeSchema, type BrainScope } from '@turnstone/shared';
 
 function checkDirectory(path: string) {
@@ -91,9 +91,27 @@ async function writeAll(file: FileHandle, bytes: Buffer) {
   await file.sync();
 }
 
+function tempPrefix(path: string) {
+  return '.turnstone-' + basename(path) + '.';
+}
+
+// Run inside the scope queue, so no live write for these targets can be in flight.
+export async function cleanupInterruptedWrites(file: ScopeFile) {
+  const prefixes = [file.path, file.state, file.previous].map(tempPrefix);
+  const suffix = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/;
+  checkDirectory(file.dir);
+  for (const entry of await fs.readdir(file.dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !prefixes.some(p => entry.name.startsWith(p) && suffix.test(entry.name.slice(p.length)))) {
+      continue;
+    }
+    const path = join(file.dir, entry.name);
+    if (checkFile(path)) await fs.unlink(path);
+  }
+}
+
 export async function atomicWrite(path: string, text: string, beforeRename?: () => Promise<boolean>) {
   const dir = dirname(path);
-  const temp = join(dir, '.' + randomUUID() + '.tmp');
+  const temp = join(dir, tempPrefix(path) + randomUUID() + '.tmp');
   checkFile(path);
   const file = await fs.open(temp, 'wx', 0o600);
   let published = false;

@@ -58,6 +58,8 @@ it('uses only GET on fixed GitHub endpoints, even with untrusted pagination link
 
 it.each([
   [429, { 'retry-after': '5' }, 5000],
+  [429, { 'retry-after': '9007199254000' }, 86_400_000],
+  [403, { 'x-ratelimit-reset': '9007199254000', 'x-ratelimit-remaining': '0' }, 86_400_000],
   [429, { 'retry-after': 'Thu, 01 Jan 1970 00:01:00 GMT' }, 59000],
   [403, { 'x-ratelimit-reset': '61', 'x-ratelimit-remaining': '0' }, 60000],
   [429, {}, 60000],
