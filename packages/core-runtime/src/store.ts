@@ -62,9 +62,10 @@ export class RuntimeStore extends Services {
 
   async reconcileOperation(id: string, lookup: OperationLookup) {
     const row = this.operations.get(id);
-    // A receipt lookup must not erase recovery evidence before the run is fenced.
-    if (row?.state === 'uncertain' && this.getRun(row.runId).status === 'running')
-      throw new RuntimeError('conflict');
+    if (!row) throw new Error('unknown_operation');
+    // Never let a concurrent dispatched -> uncertain commit bypass the run fence.
+    if (row.state !== 'uncertain') return row;
+    if (this.getRun(row.runId).status === 'running') throw new RuntimeError('conflict');
     return this.operations.reconcile(id, lookup);
   }
 

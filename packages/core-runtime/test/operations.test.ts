@@ -84,6 +84,50 @@ it('keeps a committed receipt successful when the deadline interrupts MCP cleanu
   expect(send).toHaveBeenCalledTimes(1);
 });
 
+it('retains recovery evidence when another Core loses the receipt just after the first read', async () => {
+  class Observer extends RuntimeStore {
+    pauseAfterFirstRead(id: string) {
+      // Resume the synchronous reader with its actual snapshot. All later reads see live commits.
+      const snapshot = this.operations.get(id)!;
+      expect(snapshot.state).toBe('dispatched');
+      vi.spyOn(this.operations, 'get').mockReturnValueOnce(snapshot);
+    }
+  }
+  let loseReceipt!: () => void;
+  const reply = new Promise<never>((_, reject) => { loseReceipt = () => reject(new Error('lost')); });
+  let finish!: (response: Response) => void;
+  const cleanup = new Promise<Response>(resolve => { finish = resolve; });
+  const send = vi.fn(() => reply);
+  const { store, dataDir } = await serve({ mcp: registration(send, undefined, () => cleanup) });
+  const run = store.startRun('write', seed(store).input);
+  const id = operationId(run.id, 'write');
+  await expect.poll(() => send.mock.calls.length).toBe(1);
+  const observer = new Observer(join(dataDir, 'runtime.sqlite'));
+  const other = await startRuntime({ dataDir, token, openStore: () => observer });
+  try {
+    observer.pauseAfterFirstRead(id);
+    loseReceipt();
+    await expect.poll(() => store.getOperation(id)?.state).toBe('uncertain');
+    const lookup = vi.fn(async () => receipt);
+    const observed = await observer.reconcileOperation(id, lookup);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(observed.state).toBe('dispatched');
+    expect(observer.getRun(run.id).status).toBe('running');
+    expect(observer.getOperation(id)).toMatchObject({ state: 'uncertain', externalRef: null });
+    await expect(observer.reconcileOperation(id, lookup)).rejects.toThrow('conflict');
+    expect(lookup).not.toHaveBeenCalled();
+    finish(new Response(null, { status: 204 }));
+    await expect.poll(() => observer.getRun(run.id).errorCode).toBe('delivery_uncertain');
+    expect(await observer.reconcileOperation(id, lookup)).toMatchObject(receipt);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'failed', attempt: 1 });
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    finish(new Response(null, { status: 204 }));
+    await other.close();
+  }
+});
+
 it('fences a lost owner between uncertain settlement and run completion before allowing lookup', async () => {
   const dataDir = profile();
   const path = join(dataDir, 'runtime.sqlite');
@@ -137,6 +181,9 @@ it('does not fence a live owner, then fences cancelled I/O and rejects unsafe re
   const other = await startRuntime({ dataDir, token });
   try {
     expect(other.store.getOperation(id)?.state).toBe('dispatched');
+    const lookup = vi.fn(async () => receipt);
+    expect(await other.store.reconcileOperation(id, lookup)).toMatchObject({ state: 'dispatched' });
+    expect(lookup).not.toHaveBeenCalled();
     expect(other.store.getRun(run.id).status).toBe('running');
   } finally { await other.close(); }
   store.cancelRun('stop', { runId: run.id });
