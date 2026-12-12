@@ -2,16 +2,15 @@ import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   IdSchema, ProviderRequestSchema, ProviderEventSchema, PullRequestSchema, RepositorySchema,
-  type ProviderEvent, type ProviderRequest, type PullRequest,
+  type GitHubReader, type ProviderEvent, type ProviderRequest,
 } from '@turnstone/shared';
 import { publicData } from './privacy.js';
 
 type Model = 'openai' | 'chatgpt';
 interface Approval { provider: Model; runId: string; attempt: number }
-export interface Broker {
+export interface Broker extends GitHubReader {
   approve(request: Approval, signal: AbortSignal): Promise<boolean>;
   stream(provider: Model, input: ProviderRequest, signal: AbortSignal): AsyncIterable<ProviderEvent>;
-  listOpen(repository: string, signal: AbortSignal): AsyncIterable<PullRequest>;
 }
 
 // Private fork channel only. Codex login, refresh, logout and turns share the same client in Main.
@@ -22,6 +21,14 @@ export function serve(child: ChildProcess, broker: Broker) {
   async function dispatch(data: Record<string, unknown>, signal: AbortSignal, emit: (value: unknown) => Promise<void>) {
     if (data.type === 'pulls') {
       const repository = RepositorySchema.max(256).parse(data.repository);
+      if ('number' in data) {
+        const number = PullRequestSchema.shape.number.parse(data.number);
+        const pr = await broker.get(repository, number, signal);
+        signal.throwIfAborted();
+        if (pr.repository !== repository || pr.number !== number) throw new Error();
+        await emit(publicData(PullRequestSchema.parse({ ...pr, body: '' })));
+        return;
+      }
       for await (const pr of broker.listOpen(repository, signal)) {
         signal.throwIfAborted();
         if (pr.repository !== repository) throw new Error();

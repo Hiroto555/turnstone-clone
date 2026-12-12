@@ -59,8 +59,15 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
       setBase(result.snapshot);
       setDraft(result.snapshot.entries);
       setConflict(result.conflicts.length ? { result, draft } : undefined);
-    } catch {
-      setError('保存できませんでした。下書きはそのままです。接続と競合を確認してください。');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('masked_brain')) {
+        setError('機密情報の可能性があるため保存を中止しました。下書きの内容を確認してください。');
+      } else if (message.includes('masked_result')) {
+        setError('保存処理後のファイルに機密情報が含まれるため表示できません。元ファイルで結果を確認してください。');
+      } else {
+        setError('保存できませんでした。下書きはそのままです。接続と競合を確認してください。');
+      }
     } finally { setSaving(false); }
   }
 

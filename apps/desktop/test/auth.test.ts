@@ -34,7 +34,9 @@ it('limits the UI preview without truncating scheduled scans', async () => {
         yield { repository, number, title: 'Title', body: 'private', author: 'A', createdAt: 1, updatedAt: 2 };
       }
     }
-    get = vi.fn();
+    async get(repository: string, number: number) {
+      return { repository, number, title: 'Detail', body: 'private', author: 'A', createdAt: 1, updatedAt: 2 };
+    }
   }
   const auth = new Auth(vault, directory, native, async () => ({
     CodexProvider: vi.fn() as never, GitHubPullRequestReader,
@@ -44,6 +46,8 @@ it('limits the UI preview without truncating scheduled scans', async () => {
   for await (const pr of auth.listOpen('a/b', new AbortController().signal)) results.push(pr);
   expect(results).toHaveLength(1001);
   expect(results.at(-1)?.body).toBe('');
+  await expect(auth.getPullRequest('a/b', 1001, new AbortController().signal))
+    .resolves.toMatchObject({ title: 'Detail', number: 1001, body: '' });
 });
 
 it.each(['unknown', 'basic_text', 'disabled'] as const)('refuses %s before reading clipboard', async backend => {
