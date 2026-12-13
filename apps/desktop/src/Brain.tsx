@@ -1,7 +1,14 @@
 import type { Bot, BrainChange, BrainEntry, BrainResult, BrainScope, BrainSnapshot } from '@turnstone/shared';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { WorkspaceBridge } from './bridge.js';
 import { Icon } from './elements.js';
+
+export interface ConflictItem {
+  key: string;
+  id: string;
+  reason: BrainResult['conflicts'][number]['reason'];
+  markdown?: string | undefined;
+}
 
 export function diff(base: BrainEntry[], draft: BrainEntry[]): BrainChange[] {
   const original = new Map(base.map(entry => [entry.id, entry.markdown]));
@@ -13,13 +20,104 @@ export function diff(base: BrainEntry[], draft: BrainEntry[]): BrainChange[] {
   ];
 }
 
-export function Conflicts({ result, draft }: { result: BrainResult; draft: BrainEntry[] }) {
+function nextEntryId(base: BrainSnapshot | undefined, draft: BrainEntry[]): string {
+  const used = new Set([
+    ...draft.map(entry => entry.id),
+    ...(base?.entries.map(entry => entry.id) ?? []),
+    ...(base?.tombstones.map(entry => entry.id) ?? []),
+  ]);
+  let id = crypto.randomUUID();
+  while (used.has(id)) id = crypto.randomUUID();
+  return id;
+}
+
+export function reconcile(
+  base: BrainSnapshot,
+  draft: BrainEntry[],
+  latest: BrainSnapshot,
+): { draft: BrainEntry[]; conflicts: ConflictItem[] } {
+  if (latest.digest === base.digest && latest.revision === base.revision) {
+    return { draft, conflicts: [] };
+  }
+  const original = new Map(base.entries.map(entry => [entry.id, entry.markdown]));
+  const proposed = new Map(draft.map(entry => [entry.id, entry.markdown]));
+  const disk = new Map(latest.entries.map(entry => [entry.id, entry.markdown]));
+  const deleted = new Set(latest.tombstones.map(item => item.id));
+  const conflicts: ConflictItem[] = [];
+  const next: BrainEntry[] = [];
+
+  for (const entry of latest.entries) {
+    const { id, markdown } = entry;
+    const user = proposed.get(id);
+    if (!original.has(id)) {
+      if (user !== undefined && user !== markdown) {
+        conflicts.push({ key: crypto.randomUUID(), id, reason: 'concurrent_edit', markdown: user });
+      }
+      next.push(entry);
+      continue;
+    }
+    const before = original.get(id)!;
+    if (user === undefined) {
+      if (markdown !== before) {
+        conflicts.push({ key: crypto.randomUUID(), id, reason: 'concurrent_edit' });
+        next.push(entry);
+      }
+    } else if (user === before || user === markdown) {
+      next.push(entry);
+    } else if (markdown === before) {
+      next.push({ id, markdown: user });
+    } else {
+      conflicts.push({ key: crypto.randomUUID(), id, reason: 'concurrent_edit', markdown: user });
+      next.push(entry);
+    }
+  }
+
+  for (const entry of draft) {
+    if (disk.has(entry.id)) continue;
+    const before = original.get(entry.id);
+    if (before !== undefined) {
+      if (entry.markdown !== before) {
+        conflicts.push({ key: crypto.randomUUID(), id: entry.id, reason: 'deleted', markdown: entry.markdown });
+      }
+    } else if (deleted.has(entry.id)) {
+      conflicts.push({ key: crypto.randomUUID(), id: entry.id, reason: 'deleted', markdown: entry.markdown });
+    } else {
+      next.push(entry);
+    }
+  }
+
+  return { draft: next, conflicts };
+}
+
+export function Conflicts({ result, draft, items, disabled, copy, move, dismiss }: {
+  result?: BrainResult | undefined;
+  draft?: BrainEntry[] | undefined;
+  items?: ConflictItem[] | undefined;
+  disabled?: boolean | undefined;
+  copy?: ((key: string) => void) | undefined;
+  move?: ((key: string) => void) | undefined;
+  dismiss?: ((key: string) => void) | undefined;
+}) {
+  const list: ConflictItem[] = items ?? (result?.conflicts ?? []).map(({ id, reason }) => ({
+    key: id, id, reason, markdown: draft?.find(e => e.id === id)?.markdown,
+  }));
+  if (!list.length) return null;
   return <section role="alert" className="conflict">
     <strong>別の編集と競合しました</strong>
-    <p>競合した項目はディスクの内容を優先しました。下書きを確認して、必要な変更だけを反映してください。</p>
-    {result.conflicts.map(({ id, reason }) => <div key={id}>
-      <b>{id} · {reason === 'deleted' ? '削除済み' : '同時編集'}</b>
-      <pre>{draft.find(e => e.id === id)?.markdown ?? '削除を提案'}</pre>
+    <p>保存済みの内容を残しています。提案を別の項目に移すか、複製して比較できます。</p>
+    {list.map(({ key, id, reason, markdown }) => <div key={key}>
+      <div className="row">
+        <b title={id}>{reason === 'deleted' ? '削除済み' : '同時編集'} · {id.slice(0, 8)}</b>
+        {(copy || move || dismiss) && <div className="actions">
+          {markdown !== undefined && copy && <button type="button" className="small" disabled={disabled}
+            title="提案を残し、新しい項目にも同じ内容を追加" onClick={() => copy(key)}>下書きに複製</button>}
+          {markdown !== undefined && move && <button type="button" className="small" disabled={disabled}
+            title="提案を新しい項目に移して、この競合を閉じる" onClick={() => move(key)}>下書きへ移動</button>}
+          {dismiss && <button type="button" className="small" disabled={disabled}
+            onClick={() => dismiss(key)}>解決済みにする</button>}
+        </div>}
+      </div>
+      <pre>{markdown ?? '削除を提案'}</pre>
     </div>)}
   </section>;
 }
@@ -27,20 +125,39 @@ export function Conflicts({ result, draft }: { result: BrainResult; draft: Brain
 function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope }) {
   const [base, setBase] = useState<BrainSnapshot>();
   const [draft, setDraft] = useState<BrainEntry[]>([]);
-  const [conflict, setConflict] = useState<{ result: BrainResult; draft: BrainEntry[] }>();
+  const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [revision, refresh] = useState(0);
   const botId = scope.kind === 'bot' ? scope.botId : undefined;
+  const current = useRef({ base, draft });
+  current.current = { base, draft };
+  const previousBotId = useRef(botId);
+
   useEffect(() => {
     let active = true;
+    const reset = previousBotId.current !== botId;
+    previousBotId.current = botId;
+    if (reset) {
+      setBase(undefined);
+      setDraft([]);
+      setConflicts([]);
+    }
     setLoading(true);
     setError('');
     void api.readBrain(botId ? { kind: 'bot', botId } : { kind: 'shared' }).then(value => {
       if (!active) return;
+      const snapshot = reset ? undefined : current.current.base;
+      if (!snapshot) {
+        setBase(value);
+        setDraft(value.entries);
+        return;
+      }
+      const next = reconcile(snapshot, current.current.draft, value);
       setBase(value);
-      setDraft(value.entries);
+      setDraft(next.draft);
+      if (next.conflicts.length) setConflicts(items => [...items, ...next.conflicts]);
     }).catch(error => {
       if (active) setError(error instanceof Error && error.message.includes('masked_brain')
         ? '機密情報を含むため表示できません。元ファイルを直接編集してください。'
@@ -49,16 +166,39 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [api, botId, revision]);
+
   const changes = base ? diff(base.entries, draft) : [];
+  function addProposal(markdown: string) {
+    setDraft(items => [...items, { id: nextEntryId(current.current.base, items), markdown }]);
+  }
+  function copyProposal(key: string) {
+    const item = conflicts.find(entry => entry.key === key);
+    if (item?.markdown !== undefined) addProposal(item.markdown);
+  }
+  function moveProposal(key: string) {
+    const item = conflicts.find(entry => entry.key === key);
+    if (item?.markdown === undefined) return;
+    addProposal(item.markdown);
+    setConflicts(items => items.filter(entry => entry.key !== key));
+  }
+  function dismissConflict(key: string) {
+    setConflicts(items => items.filter(entry => entry.key !== key));
+  }
   async function save() {
-    if (!base || saving || !changes.length) return;
+    if (!base || saving || loading || !changes.length) return;
     setSaving(true);
     setError('');
     try {
       const result = await api.commitBrain({ base, changes }, crypto.randomUUID());
+      const added: ConflictItem[] = result.conflicts.map(({ id, reason }) => ({
+        key: crypto.randomUUID(),
+        id,
+        reason,
+        markdown: draft.find(e => e.id === id)?.markdown,
+      }));
       setBase(result.snapshot);
       setDraft(result.snapshot.entries);
-      setConflict(result.conflicts.length ? { result, draft } : undefined);
+      if (added.length) setConflicts(items => [...items, ...added]);
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       if (message.includes('masked_brain')) {
@@ -72,24 +212,30 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
   }
 
   return <>
-    <div className="row file"><code>{botId ? 'brain/bots/' + botId + '.md' : 'brain/shared.md'}</code>
+    <div className="row file"><Icon name="file"/><code>{botId ? 'brain/bots/' + botId + '.md' : 'brain/shared.md'}</code>
       {base && <small>rev. {base.revision}</small>}
-      <button disabled={!!changes.length || saving || loading} onClick={() => refresh(n => n + 1)}>再読込</button>
+      <button className="bare" disabled={saving || loading} onClick={() => refresh(n => n + 1)}><Icon name="refresh"/>再読込</button>
     </div>
     {error && <p role="alert">{error}</p>}
-    {conflict && <Conflicts {...conflict}/>}
+    {!!conflicts.length && <Conflicts items={conflicts} disabled={saving || loading}
+      copy={copyProposal} move={moveProposal} dismiss={dismissConflict}/>}
     {loading && <p>読み込み中…</p>}
-    {base && <fieldset disabled={saving || loading} data-dirty={!!changes.length || !!conflict}>
-      {!draft.length && <p>まだ記憶がありません。項目ごとに Markdown で記録できます。</p>}
-      {draft.map(({ id, markdown }, index) => <div className="card" key={id}>
-        <div className="row"><code>{'<!-- entry:' + id + ' -->'}</code>
+    {base && <fieldset disabled={saving || loading} data-dirty={!!changes.length || !!conflicts.length}>
+      {!draft.length && <div className="brain-blank">
+        <Icon name="brain"/>
+        <strong>まだ記憶がありません</strong>
+        <p>{botId ? 'この Bot に任せる仕事や、回答の形式を記録できます。' :
+          'チームの共通ルールや用語を Markdown で記録できます。'}</p>
+      </div>}
+      {draft.map(({ id, markdown }, index) => <div className="card" key={id} data-entry-id={id}>
+        <div className="row"><strong title={'<!-- entry:' + id + ' -->'}>記憶 {index + 1}</strong>
           <button className="small" onClick={() => setDraft(draft.filter(entry => entry.id !== id))}>削除</button>
         </div>
         <textarea aria-label={'記憶 ' + (index + 1)} rows={5} value={markdown} placeholder="Markdown で入力…"
           onChange={e => setDraft(draft.map(item => item.id === id ? { id, markdown: e.target.value } : item))}/>
       </div>)}
       <div className="actions">
-        <button onClick={() => setDraft([...draft, { id: crypto.randomUUID(), markdown: '' }])}>
+        <button onClick={() => setDraft(items => [...items, { id: nextEntryId(base, items), markdown: '' }])}>
           <Icon name="plus"/>項目を追加</button>
         <button disabled={!changes.length} onClick={() => setDraft(base.entries)}>元に戻す</button>
         <button disabled={!changes.length || draft.some(entry => !entry.markdown.trim())}
@@ -101,8 +247,8 @@ function FileEditor({ api, scope }: { api: WorkspaceBridge; scope: BrainScope })
 
 export function Brain({ api, bot }: { api: WorkspaceBridge; bot?: Bot | undefined }) {
   const [personal, setPersonal] = useState(false);
-  return <section className="scroll"><div className="page">
-    <h2>Brain</h2><p>共有ファイルは全 Bot から、個別の記憶はその Bot だけが参照します。</p>
+  return <section className="scroll"><div className="page brain-page">
+    <h2>Brain</h2><p>共有の記憶は全 Bot が、個別の記憶はその Bot だけが参照します。</p>
     <div className="tabs">
       <button aria-pressed={!personal} onClick={() => setPersonal(false)}>共有 Brain</button>
       {bot && <button aria-pressed={personal} onClick={() => setPersonal(true)}>{bot.name} の記憶</button>}
