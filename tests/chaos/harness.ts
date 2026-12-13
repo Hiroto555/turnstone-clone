@@ -1,12 +1,13 @@
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onTestFinished } from 'vitest';
 
 export function profile() {
-  const dir = mkdtempSync(join(tmpdir(), 'turnstone-chaos-'));
+  // Low-level Brain operations require the same canonical path as the store.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'turnstone-chaos-')));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

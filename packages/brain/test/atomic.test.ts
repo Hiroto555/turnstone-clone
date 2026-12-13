@@ -70,7 +70,9 @@ it.each(['zero progress', 'file sync', 'rename', 'dir sync'])(
       return file;
     });
     if (step === 'rename') vi.spyOn(fs, 'rename').mockImplementation(fail);
-    await expect(atomicWrite(path, 'new')).rejects.toThrow();
+    await expect(atomicWrite(path, 'new')).rejects.toThrow(
+      step === 'zero progress' ? 'Brain write made no progress' : step,
+    );
     expect(await fs.readFile(path, 'utf8')).toBe(step === 'dir sync' ? 'new' : old);
     expect((await fs.readdir(dirname(path))).filter(name => name.endsWith('.tmp'))).toEqual([]);
   },
