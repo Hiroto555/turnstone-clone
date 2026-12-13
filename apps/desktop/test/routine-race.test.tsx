@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { WorkspaceBridge } from '../src/bridge.js';
 import {
   createRetryWindow, createRoutineStore, Routines, syncRetryWindow, watchRetryWindow,
-  type RetryHost, type RetryWindow, type RoutineListState,
+  type RetryHost, type RetryWindow, type RoutineListState, type VisibilityTarget,
 } from '../src/Routines.js';
 import type { Conversation } from '../src/thread.js';
 
@@ -45,14 +45,9 @@ function createMockHost() {
     addEventListener: (_type, fn) => { focusListeners.add(fn); },
     removeEventListener: (_type, fn) => { focusListeners.delete(fn); },
   };
-  const doc = {
-    addEventListener: (_type: string, fn: EventListenerOrEventListenerObject) => {
-      if (typeof fn === 'function') visibilityListeners.add(() => fn(new Event('visibilitychange')));
-    },
-    removeEventListener: (_type: string, fn: EventListenerOrEventListenerObject) => {
-      void fn;
-      visibilityListeners.clear();
-    },
+  const doc: VisibilityTarget = {
+    addEventListener: (_type, fn) => { visibilityListeners.add(fn); },
+    removeEventListener: (_type, fn) => { visibilityListeners.delete(fn); },
   };
   return {
     host,

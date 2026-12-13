@@ -29,6 +29,11 @@ export interface RetryHost {
   removeEventListener(type: 'focus', fn: () => void): void;
 }
 
+export interface VisibilityTarget {
+  addEventListener(type: 'visibilitychange', fn: () => void): void;
+  removeEventListener(type: 'visibilitychange', fn: () => void): void;
+}
+
 export function createRetryWindow(
   retryAfterMs: number,
   now = Date.now(),
@@ -55,8 +60,7 @@ export function watchRetryWindow(
   until: number,
   onUpdate: (update: (current: RetryWindow | undefined) => RetryWindow | undefined) => void,
   target: RetryHost = window,
-  doc: Pick<Document, 'addEventListener' | 'removeEventListener'> | undefined =
-    typeof document === 'undefined' ? undefined : document,
+  doc: VisibilityTarget | undefined = typeof document === 'undefined' ? undefined : document,
   now: () => number = Date.now,
   elapsed: () => number = () => performance.now(),
 ) {

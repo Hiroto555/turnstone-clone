@@ -46,6 +46,11 @@ test('stale listRoutines responses, stale failures, and out-of-order overlap do 
     };
   });
 
+  const flush = () => page.evaluate(async () => {
+    await window.turnstone!.health({});
+    await new Promise<void>(resolve => queueMicrotask(resolve));
+  });
+
   try {
     // 1. Hold initial listRoutines ([]) while user creates a routine; stale response must not wipe it.
     await gate.evaluate(g => g.hold(1));
@@ -58,7 +63,7 @@ test('stale listRoutines responses, stale failures, and out-of-order overlap do 
     await approve(page);
     await expect(page.getByText(/15 分ごと · 次回/)).toBeVisible();
     await gate.evaluate(g => g.release(0, 'ok'));
-    await page.evaluate(() => window.turnstone!.health({}));
+    await flush();
     await expect(page.getByText(/15 分ごと · 次回/)).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
 
@@ -70,7 +75,7 @@ test('stale listRoutines responses, stale failures, and out-of-order overlap do 
     await approve(page);
     await expect(page.getByText(/停止中/)).toBeVisible();
     await gate.evaluate(g => g.release(1, 'ok'));
-    await page.evaluate(() => window.turnstone!.health({}));
+    await flush();
     await expect(page.getByText(/停止中/)).toBeVisible();
     await expect(button(page, '再開')).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
@@ -83,7 +88,7 @@ test('stale listRoutines responses, stale failures, and out-of-order overlap do 
     await approve(page);
     await expect(page.getByText(/15 分ごと · 次回/)).toBeVisible();
     await gate.evaluate(g => g.release(2, 'fail'));
-    await page.evaluate(() => window.turnstone!.health({}));
+    await flush();
     await expect(page.getByText(/15 分ごと · 次回/)).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
 
@@ -98,7 +103,7 @@ test('stale listRoutines responses, stale failures, and out-of-order overlap do 
     await page.clock.fastForward(30_000);
     await expect(page.getByText(/停止中/)).toBeVisible();
     await gate.evaluate(g => g.release(3, 'ok'));
-    await page.evaluate(() => window.turnstone!.health({}));
+    await flush();
     await expect(page.getByText(/停止中/)).toBeVisible();
     await expect(button(page, '再開')).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
