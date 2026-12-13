@@ -41,16 +41,18 @@ export const test = base.extend<{ profile: string; app: ElectronApplication }>({
   },
   page: async ({ app }, use, info) => {
     const page = await app.firstWindow();
-    if (process.platform === 'darwin') {
-      const native = await app.browserWindow(page);
-      expect(await native.evaluate(win => [win.isVisible(), win.isFocusable()])).toEqual([false, false]);
-    }
     const errors: Error[] = [];
     page.on('pageerror', error => errors.push(error));
     try {
       await expect(page).toHaveURL(pathToFileURL(join(desktop, 'dist/renderer/index.html')).href);
       await expect(page.getByRole('navigation').getByRole('status')).toHaveText('接続済み');
       await expect(page.locator('.workspace .banner')).toHaveCount(0);
+      // firstWindow can resolve before macOS has delivered the initial show.
+      // Verify the settled window after the renderer is ready, before any input.
+      if (process.platform === 'darwin') {
+        const native = await app.browserWindow(page);
+        await expect.poll(() => native.evaluate(win => [win.isVisible(), win.isFocusable()])).toEqual([false, false]);
+      }
       await use(page);
       expect(errors).toEqual([]);
     } finally {

@@ -13,7 +13,7 @@ if (platform === 'darwin') {
     window.setIgnoreMouseEvents(true);
     window.webContents.setBackgroundThrottling(false);
     window.on('show', () => window.hide());
-    if (window.isVisible()) window.hide();
+    window.webContents.once('did-finish-load', () => window.hide());
   });
 }
 
