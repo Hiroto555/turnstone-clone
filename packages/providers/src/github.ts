@@ -13,9 +13,31 @@ const MAX_SCANS = 3;
 type Target = { page: number; budget: { remaining: number } } | { number: number };
 
 export interface GitHubCooldown {
+  /** Stable across reopen, private to the process performing the GET. */
+  processScope?(): string;
   read(connection: string): number;
   /** Atomically retain the later deadline, independent of any routine or scan. */
   extend(connection: string, until: number): void;
+}
+
+type Limit = { wall: number; elapsed: number; cleanup?: NodeJS.Timeout };
+const processLimits = new Map<string, Limit>();
+
+interface Gate {
+  connection: string;
+  cooldown: GitHubCooldown | undefined;
+  limits: Map<string, Limit>;
+  key: string;
+}
+
+function remember({ limits, key }: Gate, limit: Limit) {
+  clearTimeout(limits.get(key)?.cleanup);
+  limits.set(key, limit);
+  if (limits !== processLimits) return;
+  // Eventually release abandoned profiles without retaining the Reader or its credentials.
+  limit.cleanup = setTimeout(() => {
+    if (processLimits.get(key) === limit) processLimits.delete(key);
+  }, MAX_RETRY_AFTER_MS + 1).unref();
 }
 
 /** The Reader's deadline uses the same wall clock as the durable schedule. */
@@ -68,7 +90,7 @@ async function json(response: Response, signal: AbortSignal) {
 export class GitHubPullRequestReader implements GitHubReader {
   private readonly now: () => number;
   private readonly elapsed: () => number;
-  private readonly limits = new Map<string, { wall: number; elapsed: number }>();
+  private readonly limits = new Map<string, Limit>();
   constructor(private readonly options: GitHubOptions = {}) {
     this.now = options.now ?? Date.now;
     this.elapsed = options.elapsed ?? options.now ?? (() => performance.now());
@@ -134,23 +156,27 @@ export class GitHubPullRequestReader implements GitHubReader {
     return result;
   }
 
-  private checkLimit(connection: string, cooldown: GitHubCooldown | undefined) {
-    const local = this.limits.get(connection);
+  private checkLimit({ connection, cooldown, limits, key }: Gate) {
+    const local = limits.get(key);
     const wall = Math.max(local?.wall ?? 0, cooldown?.read(connection) ?? 0);
     const now = this.now();
     const wait = Math.ceil(Math.max(wall - now, (local?.elapsed ?? 0) - this.elapsed()));
-    if (wait > 0) throw new GitHubCooldownError(wait, now + wait);
-    this.limits.delete(connection);
+    // A local recheck is not a new server response. Never project elapsed time
+    // onto a corrected wall clock and persist that projection as a new deadline.
+    if (wait > 0) throw new GitHubCooldownError(wait, wall);
+    clearTimeout(local?.cleanup);
+    limits.delete(key);
   }
 
-  private observe(response: Response, target: Target, connection: string, cooldown: GitHubCooldown | undefined) {
+  private observe(response: Response, target: Target, gate: Gate) {
+    const { connection, cooldown, limits, key } = gate;
     const now = this.now();
     const serverDate = Date.parse(response.headers.get('date') ?? '');
     const reference = Number.isFinite(serverDate) ? serverDate : now;
     const extend = (wait: number) => {
-      const local = this.limits.get(connection);
+      const local = limits.get(key);
       const wall = Math.max(local?.wall ?? 0, now + wait);
-      this.limits.set(connection, { wall, elapsed: Math.max(local?.elapsed ?? 0, this.elapsed() + wait) });
+      remember(gate, { wall, elapsed: Math.max(local?.elapsed ?? 0, this.elapsed() + wait) });
       cooldown?.extend(connection, wall);
     };
     try {
@@ -159,7 +185,7 @@ export class GitHubPullRequestReader implements GitHubReader {
       if (response.status === 404 && 'number' in target) throw new GitHubDetailNotFoundError();
       if (error instanceof ProviderError && error.code === 'rate_limit') {
         extend(error.retryAfterMs ?? 60_000);
-        if (cooldown) this.checkLimit(connection, cooldown);
+        if (cooldown) this.checkLimit(gate);
       }
       throw error;
     }
@@ -196,11 +222,16 @@ export class GitHubPullRequestReader implements GitHubReader {
         }
         combined.throwIfAborted();
         if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
-        this.checkLimit(connection, cooldown);
+        const scope = cooldown?.processScope?.();
+        const gate = {
+          connection, cooldown, limits: scope === undefined ? this.limits : processLimits,
+          key: scope === undefined ? connection : scope + ':' + connection,
+        };
+        this.checkLimit(gate);
         // Record response headers even when a cancelled consumer no longer needs the body.
         const response = await abortable((this.options.fetch ?? fetch)(url, {
           method: 'GET', redirect: 'error', headers, signal: combined,
-        }).then(response => this.observe(response, target, connection, cooldown)), combined);
+        }).then(response => this.observe(response, target, gate)), combined);
         // Never follow the URL in Link; rebuild the next page on the pinned host.
         const more = /;\s*rel="next"/i.test(response.headers.get('link') ?? '');
         return { data: await json(response, combined), more };

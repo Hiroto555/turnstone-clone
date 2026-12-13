@@ -1,7 +1,8 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'vite';
@@ -311,6 +312,32 @@ it('passes only a missing detail across the private channel and keeps the scan i
   child.send({ type: 'stop' });
   expect(await exit).toEqual([0, null]);
 }, 20_000);
+
+it('shares elapsed limits across Vault recreation, not across profiles or credentials', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vault-rate-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'first'));
+  let now = Date.now();
+  let elapsed = 0;
+  const fetch = vi.fn(async () => Response.json([])).mockResolvedValueOnce(
+    new Response(null, { status: 429, headers: { 'retry-after': '120' } }));
+  const read = (profile: string, token: string) => new GitHubPullRequestReader({
+    now: () => now, elapsed: () => elapsed, token: async () => token,
+    cooldown: new Vault(join(root, profile), {} as never).githubCooldown, fetch,
+  }).listOpen('a/test', new AbortController().signal).next();
+  await expect(read('first', 'synthetic-a')).rejects.toMatchObject({ retryAfterMs: 120_000 });
+  now += 8 * 60 * 60_000;
+  elapsed = 119_999;
+  await expect(read('first', 'synthetic-a')).rejects.toMatchObject({ retryAfterMs: 1 });
+  symlinkSync(join(root, 'first'), join(root, 'alias'), 'junction');
+  await expect(read('alias', 'synthetic-a')).rejects.toMatchObject({ retryAfterMs: 1 });
+  expect(fetch).toHaveBeenCalledOnce();
+  expect((await read('second', 'synthetic-a')).done).toBe(true);
+  expect((await read('first', 'synthetic-b')).done).toBe(true);
+  elapsed++;
+  expect((await read('first', 'synthetic-a')).done).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
 
 it('shares the Main deadline across a real Core restart, another routine and manual reads', async () => {
   const directory = await buildCore();

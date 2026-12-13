@@ -131,6 +131,7 @@ export class Services extends Catalog {
   readonly routines = {
     // A response can extend the connection's deadline even after its scan was fenced.
     githubCooldown: {
+      processScope: () => 'sqlite:' + this.db.location(),
       read: (connection: string) => Number(this.get(
         'SELECT blocked_until FROM github_cooldowns WHERE connection=?', connection,
       )?.blocked_until ?? 0),

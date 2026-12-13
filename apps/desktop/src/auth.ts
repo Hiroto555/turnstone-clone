@@ -1,7 +1,7 @@
 import { codexLoginUrl, type AuthStatus, type GitHubReader, type PullRequest,
   type ProviderRequest, type Provider as Model } from '@turnstone/shared';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import type { SafeStorage } from 'electron';
@@ -69,6 +69,8 @@ export class Vault {
 
   // Main is the single profile writer. Neither the token nor its identifier crosses IPC.
   readonly githubCooldown = {
+    processScope: () => 'vault:' + (existsSync(this.directory)
+      ? realpathSync.native(this.directory) : resolve(this.directory)),
     read: (connection: string): number => {
       try {
         const value = readFileSync(this.deadlineFile(connection), 'utf8');
