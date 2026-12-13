@@ -1,7 +1,8 @@
 import fs, { type FileHandle } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { atomicWrite } from '../src/files.js';
+import { createBrainStore } from '../src/index.js';
 import { fixture, put, shared } from './fixtures.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -112,4 +113,75 @@ it('stops retrying on persistent external edits without replacing the original',
   await expect(store.commit({ base, changes: [put('b')] })).rejects.toThrow(/repeatedly/);
   expect(edits).toBe(5);
   expect((await store.read(shared)).entries).toEqual([{ id: 'a', markdown: 'a\nhuman\nhuman\nhuman\nhuman\nhuman' }]);
+});
+
+it.each(['digest read', 'rename'])('can retry an unpublished entry after a failed %s', async step => {
+  const { root, store, seed, path } = await fixture();
+  const base = await seed(put('a'));
+  const proposal = { base, changes: [put('b')] };
+  const human = (await fs.readFile(path, 'utf8')).replace('\na\n', '\nhuman\n');
+  const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (step === 'rename' && to === path) {
+      await fs.writeFile(path, human);
+      throw new Error('rename failed');
+    }
+    await rename(from, to);
+    if (step === 'digest read' && String(to).endsWith('.state.json') &&
+        JSON.parse(await fs.readFile(to, 'utf8')).pending) {
+      // Editor is partway through writing a multibyte character.
+      await fs.writeFile(path, Buffer.from([0xe3, 0x81]));
+    }
+  });
+  await expect(store.commit(proposal, 'key')).rejects.toThrow(step === 'rename' ? /rename failed/ : /utf-8/i);
+  fault.mockRestore();
+  const journal = join(dirname(path), '.shared.md.state.json');
+  expect(JSON.parse(await fs.readFile(journal, 'utf8')).pending).toBeNull();
+  expect((await fs.readdir(dirname(path))).filter(name => name.endsWith('.tmp'))).toEqual([]);
+  if (step === 'digest read') await fs.writeFile(path, human);
+  const result = await createBrainStore(root).commit(proposal, 'key');
+  expect(result.conflicts).toEqual([]);
+  expect(result.snapshot.tombstones).toEqual([]);
+  expect(result.snapshot.entries).toEqual([{ id: 'a', markdown: 'human' }, { id: 'b', markdown: 'b' }]);
+  expect(await store.commit(proposal, 'key')).toEqual(result);
+});
+
+it('keeps the original stage until the journal withdrawal is durable', async () => {
+  const { store, seed, path } = await fixture();
+  const base = await seed(put('a'));
+  const proposal = { base, changes: [put('b')] };
+  const dir = dirname(path);
+  const journal = join(dir, '.shared.md.state.json');
+  const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (to !== journal) return rename(from, to);
+    if (!JSON.parse(await fs.readFile(from, 'utf8')).pending) throw new Error('withdrawal failed');
+    await rename(from, to);
+    await fs.appendFile(path, 'human\n');
+  });
+  await expect(store.commit(proposal, 'key')).rejects.toThrow('withdrawal failed');
+  fault.mockRestore();
+  const { staged } = JSON.parse(await fs.readFile(journal, 'utf8')).pending;
+  expect((await fs.stat(join(dir, staged.name))).ino).toBe(staged.ino);
+  const result = await store.commit(proposal, 'key');
+  expect(result.snapshot.entries).toEqual([{ id: 'a', markdown: 'a\nhuman' }, { id: 'b', markdown: 'b' }]);
+  expect(result.snapshot.tombstones).toEqual([]);
+  expect((await fs.readdir(dir)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+});
+
+it('keeps recovery conservative when rename consumed the stage before reporting an error', async () => {
+  const { store, seed, path } = await fixture();
+  const base = await seed(put('a'));
+  const proposal = { base, changes: [put('b')] };
+  const human = (await fs.readFile(path, 'utf8')).replace('\na\n', '\nhuman\n');
+  const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    await rename(from, to);
+    if (to === path) {
+      await fs.writeFile(path, human);
+      throw new Error('lost result');
+    }
+  });
+  await expect(store.commit(proposal, 'key')).rejects.toThrow('lost result');
+  fault.mockRestore();
+  await expect(store.commit(proposal, 'key')).rejects.toThrow(/Ambiguous/);
+  expect((await store.read(shared)).tombstones.map(t => t.id)).toEqual(['b']);
+  expect(await fs.readFile(path, 'utf8')).toBe(human);
 });

@@ -127,12 +127,13 @@ export async function cleanupInterruptedWrites(file: ScopeFile) {
 export type PublicationPhase = 'written' | 'synced' | 'published' | 'durable';
 
 export async function atomicWrite(path: string, text: string, beforeRename?: (file: StagedFile) => Promise<boolean>,
-  observe?: (phase: PublicationPhase) => void) {
+  observe?: (phase: PublicationPhase) => void, withdraw?: () => Promise<void>) {
   const dir = dirname(path);
   const temp = join(dir, tempPrefix(path) + randomUUID() + '.tmp');
   checkFile(path);
   const file = await fs.open(temp, 'wx', 0o600);
   let published = false;
+  let staged: StagedFile | undefined;
   try {
     let original;
     try {
@@ -145,7 +146,7 @@ export async function atomicWrite(path: string, text: string, beforeRename?: (fi
       await file.close();
     }
     const { dev, ino, ctimeMs } = original;
-    const staged = { name: basename(temp), dev, ino, ctimeMs, size: Buffer.byteLength(text) };
+    staged = { name: basename(temp), dev, ino, ctimeMs, size: Buffer.byteLength(text) };
     if (beforeRename && !await beforeRename({ ...staged })) return false;
     if (!stillStaged(path, staged)) {
       throw new Error('Brain temporary file changed before publication');
@@ -162,8 +163,11 @@ export async function atomicWrite(path: string, text: string, beforeRename?: (fi
     return true;
   } finally {
     if (!published) {
+      // A declined or failed rename can leave a journal intent. Withdraw it
+      // only with proof, keeping that proof for recovery if withdrawal fails.
+      if (withdraw && staged && stillStaged(path, staged)) await withdraw();
       checkDirectory(dir);
-      await fs.rm(temp, { force: true });
+      if (!staged || stillStaged(path, staged)) await fs.rm(temp, { force: true });
     }
   }
 }

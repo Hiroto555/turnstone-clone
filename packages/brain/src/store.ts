@@ -89,12 +89,14 @@ export class FileBrainStore implements BrainStore {
           await saveJournal(file, state);
           const latest = await readText(file.path);
           return digest(latest ?? '') === snapshot.digest && (latest === null) === (text === null);
-        }, phase => this.#onPublication?.(file.scope, phase));
-        if (!published) {
+        }, phase => this.#onPublication?.(file.scope, phase), async () => {
+          // A failed withdrawal leaves a stage to reclaim on the next load,
+          // even when this same store handles the retry.
+          this.#recovered.delete(file.path);
           state.pending = null;
           await saveJournal(file, state);
-          continue;
-        }
+        });
+        if (!published) continue;
         this.#watchers.get(file.path)?.published(result.snapshot.digest);
         confirm(state, pending);
         await saveJournal(file, state);
