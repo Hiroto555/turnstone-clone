@@ -1,10 +1,12 @@
 import type { Bot, ProviderId, Run, Thread } from '@turnstone/shared';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Connection, WorkspaceBridge } from './bridge.js';
 import { Brain } from './Brain.js';
 import { Chat } from './Chat.js';
 import { Routines } from './Routines.js';
 import { Settings } from './Settings.js';
+import { Welcome } from './Welcome.js';
+import { createDemoTeam } from './demoTeam.js';
 import { Avatar, Icon, Modal, time } from './elements.js';
 import { useThread } from './thread.js';
 import './workspace.css';
@@ -20,6 +22,17 @@ const pages = {
 };
 type Page = keyof typeof pages;
 const models = { mock: 'mock', openai: 'gpt-4.1-mini', chatgpt: 'gpt-5' };
+const demoSetup = 'turnstone.pendingDemoTeam.v1';
+
+// Remember only an interrupted setup, never prompts or the selected recipients.
+// The Core receipts, not renderer storage, make a retry idempotent.
+function pendingDemo(value?: boolean) {
+  try {
+    if (value === true) localStorage.setItem(demoSetup, '1');
+    if (value === false) localStorage.removeItem(demoSetup);
+    return localStorage.getItem(demoSetup) === '1';
+  } catch { return false; }
+}
 
 function NewBot({ api, close, created }: {
   api: WorkspaceBridge; close(): void; created(bot: Bot): void;
@@ -65,6 +78,8 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [botId, selectBot] = useState('');
   const [selectedThreads, setSelectedThreads] = useState(new Map<string, string>());
   const [drafts, setDrafts] = useState(new Map<string, string>());
+  const [recipients, setRecipients] = useState(new Map<string, string[]>());
+  const [demoFailed, setDemoFailed] = useState(() => pendingDemo());
   const [page, setPage] = useState<Page>('chat');
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -74,10 +89,39 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [version, setVersion] = useState('');
   const [refresh, reload] = useState(0);
   const [expanded, expand] = useState(false);
+  const [showTree, setShowTree] = useState(true);
+  const menu = useRef<HTMLButtonElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
   const bot = bots.find(item => item.id === botId) ?? bots[0];
   const owned = threads.filter(t => t.botId === bot?.id);
   const selected = owned.find(t => t.id === selectedThreads.get(t.botId)) ?? owned[0];
   const { thread, connection } = useThread(api, selected?.id, refresh);
+
+  useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 720px)');
+    const fit = () => setShowTree(!narrow.matches);
+    fit();
+    narrow.addEventListener('change', fit);
+    return () => narrow.removeEventListener('change', fit);
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const trigger = menu.current;
+    const wide = window.matchMedia('(min-width: 921px)');
+    const close = () => expand(false);
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open]')) close();
+    };
+    sidebar.current?.querySelector<HTMLButtonElement>('button[aria-current]')?.focus();
+    wide.addEventListener('change', close);
+    window.addEventListener('keydown', escape);
+    return () => {
+      wide.removeEventListener('change', close);
+      window.removeEventListener('keydown', escape);
+      trigger?.focus();
+    };
+  }, [expanded]);
 
   const selectThread = (botId: string, threadId: string) =>
     setSelectedThreads(current => new Map(current).set(botId, threadId));
@@ -166,6 +210,22 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     finally { setBusy(false); }
   };
   const addThread = () => createThread();
+  const addDemo = async () => {
+    if (!api || busy || !online || !canLeave()) return;
+    setBusy(true);
+    setDemoFailed(false);
+    pendingDemo(true);
+    try {
+      const { bots: team, thread } = await createDemoTeam(api);
+      setBots(all => [...new Map([...all, ...team].map(item => [item.id, item])).values()]);
+      setThreads(all => [thread, ...all.filter(t => t.id !== thread.id)]);
+      selectThread(thread.botId, thread.id);
+      selectBot(thread.botId);
+      setPage('chat');
+      pendingDemo(false);
+    } catch { setDemoFailed(true); }
+    finally { setBusy(false); }
+  };
   const status = !api ? 'offline' : online && selected ? connection : catalog;
   const statusText = { offline: '未接続', live: '接続済み', connecting: '接続中', reconnecting: '再接続中' };
   const retry = () => {
@@ -174,39 +234,56 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
 
   return <main className={expanded ? 'expanded' : ''}>
     {expanded && <button className="shade" aria-label="メニューを閉じる" onClick={() => expand(false)}/>}
-    <nav aria-label="ワークスペース">
+    <nav ref={sidebar} id="sidebar" aria-label="ワークスペース">
       <div className="brand"><Icon name="stone"/><h1>Turnstone</h1></div>
-      <small>ローカルワークスペース</small>
       {(Object.keys(pages) as Page[]).map(key => <button key={key}
         aria-current={page === key ? 'page' : undefined} onClick={() => navigate(key)}>
         <Icon name={key}/>{pages[key]}
       </button>)}
-      <div className="row bots"><small>BOTS · {bots.length}</small>
-        <button aria-label="Bot を追加" disabled={!online} onClick={() => setAdding(true)}><Icon name="plus"/></button>
+      <div className="row bots"><small>マイ Bot <span>{bots.length}</span></small>
+        <button aria-label="Bot を追加" title="Bot を追加" disabled={!online || busy}
+          onClick={() => { expand(false); setAdding(true); }}><Icon name="plus"/></button>
       </div>
       <div className="botlist">
-        {bots.map(item => <button key={item.id} aria-pressed={item.id === bot?.id} onClick={() => choose(item.id)}>
+        {bots.map(item => <button key={item.id} aria-label={item.name} title={item.name}
+          aria-pressed={item.id === bot?.id} onClick={() => choose(item.id)}>
           <Avatar bot={item}/><span className="line">{item.name}</span>
+          {item.id === bot?.id && <Icon name="chevron"/>}
         </button>)}
       </div>
       <footer><span className={'dot ' + status}/><span role="status">{statusText[status]}</span>
         {version && <small>v{version}</small>}
       </footer>
     </nav>
-    <section className="workspace">
+    <section className="workspace" inert={expanded}>
       <header>
-        <button className="menu bare" aria-label="メニュー" onClick={() => expand(!expanded)}><Icon name="menu"/></button>
+        <button ref={menu} className="menu bare" aria-label="メニュー" aria-expanded={expanded}
+          aria-controls="sidebar" onClick={() => expand(true)}><Icon name="menu"/></button>
         <strong>{pages[page]}</strong>
-        {bot && page !== 'settings' && <><span>/</span><b className="line">{bot.name}</b></>}
+        {bot && page !== 'settings' && <><Icon name="chevron"/><b className="line" title={bot.name}>{bot.name}</b></>}
         {bot && (page === 'chat' || page === 'routines') && <div className="actions">
           {!!owned.length && <select aria-label="スレッド" value={selected?.id}
             onChange={e => { if (canLeave()) selectThread(bot.id, e.target.value); }}>
-            {owned.map(t => <option key={t.id} value={t.id}>{time(t.createdAt)} · {t.id.slice(0, 6)}</option>)}
+            {owned.map((t, index) => <option key={t.id} value={t.id}>#{owned.length - index} · {time(t.createdAt)}</option>)}
           </select>}
           <button onClick={addThread} disabled={busy || !online}><Icon name="plus"/>新規スレッド</button>
+          {thread && page === 'chat' && <button className="bare panel-toggle"
+            aria-label="実行ツリーの表示" aria-expanded={showTree} aria-controls="run-tree"
+            title={showTree ? '実行ツリーを閉じる' : '実行ツリーを開く'} onClick={() => setShowTree(value => !value)}>
+            <Icon name="panel"/><span>{showTree ? '会話に戻る' : '進捗'}</span>
+            {!showTree && thread.runs.some(run => ['running', 'queued', 'waiting_for_child'].includes(run.status)) &&
+              <i aria-label="進行中"/>}
+          </button>}
         </div>}
       </header>
       {error && <p role="alert">スレッドを作成できませんでした。</p>}
+      {demoFailed && <div className="banner" role="alert">チームの準備が中断されました。
+        <button disabled={busy || !online} onClick={addDemo}>準備を再開</button>
+        <button className="bare" aria-label="準備の案内を閉じる" onClick={() => {
+          pendingDemo(false);
+          setDemoFailed(false);
+        }}><Icon name="close"/></button>
+      </div>}
       {(status === 'offline' || status === 'reconnecting') &&
         <div className="banner" role="status">
           {!api ? 'ローカル機能は Electron アプリから利用できます。' :
@@ -218,18 +295,26 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         : api && thread && bot ? page === 'routines'
           ? <Routines thread={thread} api={api} bots={bots} openChat={() => navigate('chat')} key={thread.thread.id}/>
           : <Chat thread={thread} api={api} bot={bot} bots={bots} key={thread.thread.id}
+              showTree={showTree}
               createChildDraft={busy || !online ? undefined : createThread}
+              selected={recipients.get(thread.thread.id) ?? []}
+              setSelected={ids => setRecipients(current => {
+                const next = new Map(current);
+                if (ids.length) next.set(thread.thread.id, ids);
+                else next.delete(thread.thread.id);
+                return next;
+              })}
               draft={drafts.get(thread.thread.id) ?? ''} setDraft={text => setDraft(thread.thread.id, text)}/>
+        : online && !bot ? <Welcome onCreate={() => setAdding(true)} onDemo={addDemo} busy={busy}/>
         : <div className="empty">
-          <span className="logo"><Icon name="stone"/></span>
-          <h2>{!online ? 'ローカル Bot ワークスペース' : selected ? '会話を読み込んでいます…' :
-            bot ? bot.name : '最初の Bot を作成しましょう'}</h2>
-          {!selected && <p>{bot ? 'スレッドを作成して依頼を始めましょう。' :
-            '専門の Bot に仕事を依頼し、共有 Brain に知識を蓄積できます。'}</p>}
-          {online && !selected && <button disabled={busy} className="primary"
-            onClick={bot ? addThread : () => setAdding(true)}>
-            <Icon name="plus"/>{bot ? 'スレッドを作成' : 'Bot を作成'}
-          </button>}
+          {bot ? <Avatar bot={bot}/> : <Icon name="stone"/>}
+          <h2>{!online ? 'ローカルワークスペース' : selected ? '会話を読み込んでいます…' : bot?.name}</h2>
+          {online && bot && !selected && <>
+            <p>{bot.instructions || 'スレッドを作成して依頼を始めましょう。'}</p>
+            <button disabled={busy} className="primary" onClick={addThread}>
+              <Icon name="plus"/>スレッドを作成
+            </button>
+          </>}
         </div>}
     </section>
     {adding && api && <NewBot api={api} close={() => setAdding(false)} created={item => {

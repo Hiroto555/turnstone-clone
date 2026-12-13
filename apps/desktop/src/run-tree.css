@@ -1,0 +1,817 @@
+aside.tree {
+  --tree-bg: #fafafb;
+  --tree-surface: #ffffff;
+  --tree-surface-past: #fcfcfd;
+  --tree-ink: #23242d;
+  --tree-body: #4a4d5e;
+  --tree-muted: #666878;
+  --tree-subtle: #6e7182;
+  --tree-line: #e8e9ef;
+  --tree-line-soft: #f0f0f5;
+  --tree-rail: #dcdde7;
+  --tree-rail-active: #c5bff0;
+  --tree-iris: #5549c9;
+  --tree-iris-hover: #463bb4;
+  --tree-lavender: #f2f0fc;
+  --tree-lavender-border: #dcd7f7;
+  --tree-success: #226b4e;
+  --tree-success-bar: #2f8560;
+  --tree-success-bg: #edf7f1;
+  --tree-success-border: #cbe5d6;
+  --tree-wait: #8a5610;
+  --tree-wait-bg: #fbf4e6;
+  --tree-wait-border: #eedbb4;
+  --tree-danger: #a6322c;
+  --tree-danger-bg: #fdf1f0;
+  --tree-danger-soft: #fdf6f5;
+  --tree-danger-border: #f0cecb;
+  --tree-neutral: #5c5f70;
+  --tree-neutral-bg: #f1f2f6;
+  --tree-neutral-border: #e2e3ea;
+
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: var(--tree-bg);
+  color: var(--tree-ink);
+  border-left: 1px solid var(--tree-line);
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  container-type: inline-size;
+  container-name: run-tree;
+}
+
+aside.tree :focus-visible {
+  outline: 2px solid var(--tree-iris);
+  outline-offset: 2px;
+}
+
+aside.tree .tree-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 13px 15px 11px;
+  border-bottom: 1px solid var(--tree-line);
+  background: var(--tree-bg);
+}
+
+aside.tree .tree-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  color: var(--tree-ink);
+  font-feature-settings: "palt" 1;
+}
+
+aside.tree .tree-title-icon {
+  width: 15px;
+  height: 15px;
+  color: var(--tree-muted);
+  flex-shrink: 0;
+}
+
+aside.tree .tree-title-icon-active {
+  color: var(--tree-iris);
+}
+
+aside.tree .tree-summary {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--tree-muted);
+}
+
+aside.tree .tree-summary-live {
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--tree-lavender);
+  border: 1px solid var(--tree-lavender-border);
+  color: var(--tree-iris);
+}
+
+aside.tree .tree-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--tree-iris);
+  animation: tree-pulse 2s ease-in-out infinite;
+}
+
+aside.tree > ol.tree-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 12px 18px;
+  list-style: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  scrollbar-width: thin;
+  scrollbar-color: #d4d6e1 transparent;
+}
+
+aside.tree > ol.tree-list::-webkit-scrollbar,
+aside.tree .tree-empty::-webkit-scrollbar {
+  width: 6px;
+}
+
+aside.tree > ol.tree-list::-webkit-scrollbar-track,
+aside.tree .tree-empty::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+aside.tree > ol.tree-list::-webkit-scrollbar-thumb,
+aside.tree .tree-empty::-webkit-scrollbar-thumb {
+  background: #d5d7e2;
+  border-radius: 99px;
+}
+
+aside.tree > ol.tree-list > li.tree-root {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--tree-line);
+  background: var(--tree-surface-past);
+  overflow-wrap: anywhere;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+aside.tree > ol.tree-list > li.tree-root:hover {
+  background: var(--tree-surface);
+  border-color: #dcdde6;
+}
+
+aside.tree > ol.tree-list > li.tree-root.tree-current {
+  padding: 12px 13px;
+  background: var(--tree-surface);
+  border-color: #e0e1ea;
+  box-shadow: 0 1px 2px rgba(35, 36, 45, 0.04);
+}
+
+aside.tree > ol.tree-list > li.tree-root.tree-active {
+  background: var(--tree-surface);
+  border-color: var(--tree-lavender-border);
+  box-shadow: 0 1px 3px rgba(85, 73, 201, 0.06);
+}
+
+aside.tree > ol.tree-list > li.tree-root.tree-quarantined {
+  background: var(--tree-surface);
+  border-color: var(--tree-danger-border);
+}
+
+aside.tree .tree-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+
+aside.tree .tree-actor {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+aside.tree .tree-mark {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: block;
+}
+
+aside.tree .tree-mark-running {
+  color: var(--tree-iris);
+}
+
+aside.tree .tree-mark-spin {
+  transform-origin: 8px 8px;
+  animation: tree-spin 1.7s linear infinite;
+}
+
+aside.tree .tree-mark-waiting_for_child {
+  color: var(--tree-wait);
+}
+
+aside.tree .tree-mark-succeeded {
+  color: var(--tree-success);
+}
+
+aside.tree .tree-mark-failed,
+aside.tree .tree-mark-quarantined {
+  color: var(--tree-danger);
+}
+
+aside.tree .tree-mark-queued,
+aside.tree .tree-mark-cancelled {
+  color: var(--tree-subtle);
+}
+
+aside.tree .tree-bot {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--tree-ink);
+  font-feature-settings: "palt" 1;
+}
+
+aside.tree .tree-child .tree-bot {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+aside.tree button.tree-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid #dfe0e8;
+  background: var(--tree-surface);
+  color: var(--tree-body);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  gap: 0;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+aside.tree button.tree-stop:hover:not(:disabled) {
+  background: var(--tree-danger-bg);
+  border-color: var(--tree-danger-border);
+  color: var(--tree-danger);
+}
+
+aside.tree .tree-task {
+  margin: 5px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--tree-body);
+  overflow-wrap: anywhere;
+}
+
+aside.tree .tree-prompt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+aside.tree .tree-step {
+  color: var(--tree-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+aside.tree .tree-details {
+  margin-top: 5px;
+}
+
+aside.tree .tree-details-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  padding: 2px 7px 2px 5px;
+  border-radius: 6px;
+  background: var(--tree-lavender);
+  color: var(--tree-iris);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+aside.tree .tree-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+aside.tree .tree-details-summary:hover {
+  background: #e9e5fa;
+}
+
+aside.tree .tree-chevron {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+aside.tree .tree-details[open] > .tree-details-summary .tree-chevron {
+  transform: rotate(90deg);
+}
+
+aside.tree .tree-details-body {
+  margin: 6px 0 0;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tree-line-soft);
+  background: var(--tree-bg);
+  color: var(--tree-body);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+aside.tree .tree-meta {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 8px;
+}
+
+aside.tree .tree-child .tree-meta {
+  margin-top: 5px;
+}
+
+aside.tree .tree-run-id {
+  display: inline-block;
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.3;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--tree-subtle);
+  letter-spacing: 0.01em;
+}
+
+aside.tree .badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--tree-neutral-border);
+  background: var(--tree-neutral-bg);
+  color: var(--tree-neutral);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
+
+aside.tree .badge.running {
+  background: var(--tree-lavender);
+  border-color: var(--tree-lavender-border);
+  color: var(--tree-iris);
+}
+
+aside.tree .badge.waiting_for_child {
+  background: var(--tree-wait-bg);
+  border-color: var(--tree-wait-border);
+  color: var(--tree-wait);
+}
+
+aside.tree .badge.succeeded {
+  background: var(--tree-success-bg);
+  border-color: var(--tree-success-border);
+  color: var(--tree-success);
+}
+
+aside.tree .badge.failed {
+  background: var(--tree-danger-bg);
+  border-color: var(--tree-danger-border);
+  color: var(--tree-danger);
+}
+
+aside.tree .badge.queued,
+aside.tree .badge.cancelled {
+  background: var(--tree-neutral-bg);
+  border-color: var(--tree-neutral-border);
+  color: var(--tree-neutral);
+}
+
+aside.tree .tree-error {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 7px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--tree-danger-soft);
+  border: 1px solid var(--tree-danger-border);
+  overflow-wrap: anywhere;
+}
+
+aside.tree .tree-error-msg {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #6b2b27;
+}
+
+aside.tree .tree-error-code {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.35;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--tree-subtle);
+}
+
+aside.tree .tree-quarantine {
+  margin-top: 9px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--tree-danger-soft);
+  border: 1px solid var(--tree-danger-border);
+}
+
+aside.tree .tree-quarantine-text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: #55312f;
+}
+
+aside.tree .tree-quarantine-sub {
+  margin: 5px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #724a48;
+}
+
+aside.tree button.tree-revise {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tree-lavender-border);
+  background: var(--tree-surface);
+  color: var(--tree-iris);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  gap: 5px;
+  white-space: normal;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+aside.tree button.tree-revise:hover:not(:disabled) {
+  background: var(--tree-lavender);
+  border-color: #c5bdf0;
+  color: var(--tree-iris-hover);
+}
+
+aside.tree button.tree-revise:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+aside.tree .tree-revise-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+aside.tree .tree-generation {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--tree-line-soft);
+}
+
+aside.tree .tree-gen-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+aside.tree .tree-gen-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--tree-body);
+  letter-spacing: 0.01em;
+}
+
+aside.tree .tree-generation-active > .tree-gen-head .tree-gen-label {
+  color: var(--tree-iris);
+}
+
+aside.tree .tree-generation-complete > .tree-gen-head .tree-gen-label {
+  color: var(--tree-success);
+}
+
+aside.tree .tree-gen-count {
+  display: inline-block;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--tree-muted);
+}
+
+aside.tree .tree-generation-complete > .tree-gen-head .tree-gen-count {
+  color: var(--tree-success);
+}
+
+aside.tree .tree-progress {
+  height: 2.5px;
+  margin: 6px 0 9px;
+  border-radius: 99px;
+  background: #ececf3;
+  overflow: hidden;
+}
+
+aside.tree .tree-generation-active > .tree-progress {
+  background: var(--tree-lavender);
+}
+
+aside.tree .tree-progress-bar {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--tree-iris);
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
+}
+
+aside.tree .tree-generation-complete > .tree-progress .tree-progress-bar {
+  background: var(--tree-success-bar);
+}
+
+aside.tree .tree-children {
+  margin: 0 0 0 6px;
+  padding: 0 0 0 12px;
+  list-style: none;
+  border-left: 1.5px solid var(--tree-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+aside.tree .tree-generation-active > .tree-children {
+  border-left-color: var(--tree-rail-active);
+}
+
+aside.tree .tree-generation-complete > .tree-children {
+  border-left-color: var(--tree-success-border);
+}
+
+aside.tree .tree-child {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+aside.tree .tree-child::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: -12px;
+  width: 8px;
+  height: 1.5px;
+  background: var(--tree-rail);
+}
+
+aside.tree .tree-generation-active > .tree-children > .tree-child::before {
+  background: var(--tree-rail-active);
+}
+
+aside.tree .tree-generation-complete > .tree-children > .tree-child::before {
+  background: var(--tree-success-border);
+}
+
+aside.tree .tree-generation .tree-generation {
+  margin-top: 8px;
+  padding-top: 7px;
+}
+
+aside.tree .tree-generation .tree-generation > .tree-children {
+  margin-left: 3px;
+  padding-left: 9px;
+  gap: 9px;
+}
+
+aside.tree .tree-generation .tree-generation > .tree-children > .tree-child::before {
+  left: -9px;
+  width: 6px;
+}
+
+aside.tree .tree-empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 32px 20px 44px;
+}
+
+aside.tree .tree-empty-mark {
+  width: 36px;
+  height: 36px;
+  margin-bottom: 4px;
+  flex-shrink: 0;
+}
+
+aside.tree .tree-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 23ch;
+}
+
+aside.tree .tree-empty-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--tree-ink);
+}
+
+aside.tree .tree-empty-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--tree-muted);
+}
+
+@container run-tree (max-width: 250px) {
+  aside.tree .tree-head {
+    padding: 11px 11px 9px;
+  }
+
+  aside.tree > ol.tree-list {
+    padding: 10px 8px 14px;
+  }
+
+  aside.tree > ol.tree-list > li.tree-root,
+  aside.tree > ol.tree-list > li.tree-root.tree-current {
+    padding: 9px 10px;
+  }
+}
+
+@container run-tree (min-width: 440px) {
+  aside.tree .tree-head {
+    padding: 8px 16px;
+  }
+
+  aside.tree > ol.tree-list {
+    padding: 9px 16px 12px;
+    gap: 8px;
+  }
+
+  aside.tree > ol.tree-list > li.tree-root,
+  aside.tree > ol.tree-list > li.tree-root.tree-current {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 12px;
+    row-gap: 4px;
+    align-items: center;
+    padding: 9px 13px;
+  }
+
+  aside.tree .tree-child {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 12px;
+    row-gap: 3px;
+    align-items: center;
+  }
+
+  aside.tree .tree-node-head,
+  aside.tree .tree-error,
+  aside.tree .tree-quarantine,
+  aside.tree .tree-generation {
+    grid-column: 1 / -1;
+  }
+
+  aside.tree .tree-task {
+    grid-column: 1;
+    margin-top: 0;
+  }
+
+  aside.tree .tree-prompt {
+    -webkit-line-clamp: 1;
+  }
+
+  aside.tree .tree-details {
+    grid-column: 1;
+    margin-top: 0;
+  }
+
+  aside.tree .tree-details[open] {
+    grid-column: 1 / -1;
+  }
+
+  aside.tree .tree-meta,
+  aside.tree .tree-child .tree-meta {
+    grid-column: 2;
+    margin-top: 0;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+  }
+
+  aside.tree .tree-details[open] + .tree-meta {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+    margin-top: 4px;
+  }
+
+  aside.tree .tree-generation {
+    margin-top: 6px;
+    padding-top: 7px;
+  }
+
+  aside.tree .tree-progress {
+    margin: 5px 0 7px;
+  }
+
+  aside.tree .tree-children {
+    gap: 8px;
+  }
+
+  aside.tree .tree-empty {
+    flex-direction: row;
+    text-align: left;
+    justify-content: flex-start;
+    padding: 12px 16px;
+    gap: 12px;
+  }
+
+  aside.tree .tree-empty-mark {
+    width: 28px;
+    height: 28px;
+    margin-bottom: 0;
+  }
+
+  aside.tree .tree-empty-copy {
+    max-width: none;
+    gap: 2px;
+  }
+}
+
+@keyframes tree-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes tree-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  aside.tree .tree-mark-spin,
+  aside.tree .tree-live-dot {
+    animation: none;
+  }
+
+  aside.tree .tree-progress-bar,
+  aside.tree .tree-chevron,
+  aside.tree > ol.tree-list > li.tree-root,
+  aside.tree button.tree-stop,
+  aside.tree button.tree-revise,
+  aside.tree .tree-details-summary {
+    transition: none;
+  }
+}

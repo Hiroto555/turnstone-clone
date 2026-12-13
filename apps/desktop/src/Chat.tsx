@@ -2,87 +2,47 @@ import type { Bot, Run } from '@turnstone/shared';
 import { useEffect, useRef, useState } from 'react';
 import type { WorkspaceBridge } from './bridge.js';
 import type { Conversation } from './thread.js';
-import { Approval, Avatar, Badge, Icon, originLabel, time } from './elements.js';
+import { Approval, Avatar, Icon, originLabel, time } from './elements.js';
 import { demoBots, demoPrompt } from './parallelDemo.js';
+import { DelegatePicker } from './DelegatePicker.js';
+import { Tree } from './RunTree.js';
 
-export function Tree({ thread, bots, cancel, revise, createChildDraft }: {
-  thread: Conversation; bots: Bot[]; cancel: (id: string) => void; revise?: (prompt: string) => void;
-  createChildDraft?: ((run: Run) => void) | undefined;
-}) {
-  const steps = new Map(thread.delegations.map(step => [step.childRunId, step]));
-  const origins = new Map(thread.messages.filter(m => m.role === 'user').map(m => [m.runId, m.origin]));
-  const roots: Run[] = [];
-  const children = new Map<string, Map<number, Run[]>>();
-  for (const run of thread.runs) {
-    if (!run.parentRunId) {
-      roots.push(run);
-      continue;
-    }
-    const generations = children.get(run.parentRunId) ?? new Map<number, Run[]>();
-    const generation = steps.get(run.id)?.generation ?? 0;
-    const group = generations.get(generation) ?? [];
-    group.push(run);
-    generations.set(generation, group);
-    children.set(run.parentRunId, generations);
-  }
-  const render = (run: Run) => {
-    const step = steps.get(run.id);
-    const generations = children.get(run.id);
-    return <li key={run.id}>
-      <div className="row"><strong>{bots.find(bot => bot.id === run.botId)?.name ?? run.botId}</strong>
-        {['queued', 'running', 'waiting_for_child'].includes(run.status) &&
-          <button className="small" onClick={() => cancel(run.id)}>停止</button>}
-      </div>
-      {origins.get(run.id) === 'routine'
-        ? <details><summary>定期巡回</summary><p>{run.prompt}</p></details>
-        : <p className="line" title={run.prompt}>{step?.stepKey ?? run.prompt}</p>}
-      <small className="run-id" title={run.id}>実行 {run.id.slice(0, 8)}</small>
-      {run.status === 'failed' && run.errorCode === 'poison_pill_quarantined' ? <>
-        <span title="quarantined" className="badge failed">隔離済み</span>
-        <p>この実行中に Core が繰り返し異常終了したため、自動再試行を停止しました。
-          他の実行は続行できます。再試行する場合は、内容を見直して新しい依頼として送信してください。</p>
-        {run.parentRunId && <p>この子 Bot の新規スレッドに下書きを作成します。</p>}
-        {revise && <button className="small revise" disabled={!!run.parentRunId && !createChildDraft}
-          onClick={() => run.parentRunId ? createChildDraft?.(run) : revise(run.prompt)}>見直して再送信</button>}
-      </> : <>
-        <Badge status={run.status}/>
-        {run.errorCode && <small>{run.errorCode === 'auth_required' ?
-          '接続設定から再認証してください' : run.errorCode}</small>}
-      </>}
-      {generations && [...generations].sort(([a], [b]) => a - b).map(([generation, group]) => {
-        const label = generation ? '第 ' + generation + ' 世代' : '委任先';
-        const completed = group.filter(child => child.status === 'succeeded').length;
-        return <div className="generation" key={generation}>
-          <div className="row"><strong>{label}</strong><small>{completed} / {group.length} 完了</small></div>
-          <ol aria-label={label}>{group.sort((a, b) =>
-            (steps.get(a.id)?.ordinal ?? 0) - (steps.get(b.id)?.ordinal ?? 0)).map(render)}</ol>
-        </div>;
-      })}
-    </li>;
-  };
-  return <aside className="tree">
-    <h3><Icon name="tree"/>実行ツリー</h3>
-    {roots.length ? <ol>{roots.reverse().map(render)}</ol>
-      : <p>実行すると、親 Bot と委任先の進捗がここに表示されます。</p>}
-  </aside>;
-}
+export { Tree };
 
-export function Chat({ api, thread, bot, bots, draft, setDraft, createChildDraft }: {
+const providers = { mock: 'ローカル', chatgpt: 'ChatGPT', openai: 'OpenAI API' };
+
+export function Chat({ api, thread, bot, bots, draft, setDraft, showTree = true, selected = [], setSelected, createChildDraft }: {
   api: WorkspaceBridge; thread: Conversation; bot: Bot; bots: Bot[];
+  showTree?: boolean;
   draft: string; setDraft(text: string): void;
+  selected?: string[]; setSelected?: (ids: string[]) => void;
   createChildDraft?: ((run: Run) => void) | undefined;
 }) {
   const [review, setReview] = useState<'draft' | 'demo'>();
   const delegates = demoBots(bot.id, bots);
+  const candidates = bots.filter(item => item.id !== bot.id);
+  const recipients = candidates.filter(item => selected.includes(item.id));
+  const unavailable = recipients.length !== selected.length;
+  const tooLarge = selected.length > 0 && new TextEncoder().encode(draft.trim()).length * selected.length > 256 * 1024;
+  const ready = !!draft.trim() && !unavailable && !tooLarge;
+  const destination = recipients.map(item => item.name + '（' + providers[item.provider] + '）').join('、');
+  const external = recipients.some(item => item.provider !== 'mock') || bot.provider !== 'mock';
+  const summary = destination && ('委任先 ・ ' + destination + '\n' +
+    '選択した全員に同じ依頼を送り、' + bot.name + ' が結果をまとめます。' +
+    (external ? '外部への送信には別途承認が必要です。' : '') + '\n\n');
   const [error, setError] = useState(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const waiting = thread.runs.findLast(run => run.status === 'waiting_for_child' && !run.parentRunId);
+  const children = waiting && thread.runs.filter(run => run.parentRunId === waiting.id);
+  const remaining = children?.filter(run => ['running', 'queued', 'waiting_for_child'].includes(run.status));
+  const names = remaining?.map(run => bots.find(bot => bot.id === run.botId)?.name).filter(Boolean);
   useEffect(() => {
     if (follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [thread.messages, thread.drafts]);
+  }, [thread.messages, thread.drafts, waiting?.id, remaining?.length, showTree]);
   const pending = [...thread.drafts].filter(([id]) => thread.runs.find(r => r.id === id)?.parentRunId === null);
-  return <div className="chat">
+  return <div className={showTree ? 'chat tree-open' : 'chat'}>
     <section className="conversation">
       <div className="log" ref={log} role="log" aria-label="会話" onScroll={e => {
         const { scrollTop, clientHeight, scrollHeight } = e.currentTarget;
@@ -97,6 +57,7 @@ export function Chat({ api, thread, bot, bots, draft, setDraft, createChildDraft
           const automatic = role === 'user' && origin === 'routine';
           const style = role === 'user' && origin !== 'manual' ? 'notice' : role;
           return <article className={style} key={message.id}>
+            {role === 'assistant' && <Avatar bot={bot}/>}
             <strong>{role === 'assistant' ? bot.name : origin === 'manual' ? 'あなた' : originLabel(origin)}</strong>
             <time>{time(createdAt)}</time>
             {automatic ? <details><summary>自動生成された指示を表示</summary><div>{content}</div></details>
@@ -104,41 +65,69 @@ export function Chat({ api, thread, bot, bots, draft, setDraft, createChildDraft
           </article>;
         })}
         {pending.map(([id, output]) => <article key={id} className="stream">
-          <strong>{bot.name} · 生成中</strong><div>{output.text}</div>
+          <Avatar bot={bot}/><strong>{bot.name} · 生成中</strong><div>{output.text}</div>
         </article>)}
+        {waiting && <div className="awaiting" aria-live="polite">
+          <Avatar bot={bot}/>
+          <div>
+            <strong>{bot.name}</strong>
+            <p>{names?.length ? names.join('、') + ' からの返答を待っています' : '委任先の結果を確認しています'}</p>
+          </div>
+        </div>}
       </div>
       {error && <p role="alert">停止できませんでした。実行状態を確認してください。</p>}
-      {bot.provider === 'mock' && <div className="demo">
-        <button className="small" disabled={delegates.length < 2} onClick={() => setReview('demo')}>
-          <Icon name="tree"/>並列委任デモ
-        </button>
-        <small className="line">{delegates.length < 2
-          ? '他に Mock Bot が 2 体必要です' : delegates.map(bot => bot.name).join(' ＋ ')}</small>
-      </div>}
-      <form className="compose" onSubmit={e => { e.preventDefault(); if (draft.trim()) setReview('draft'); }}>
-        <textarea ref={composer} aria-label="メッセージ" placeholder={bot.name + ' にメッセージを送る…'}
-          maxLength={65536} value={draft} rows={3} onChange={e => setDraft(e.target.value)}
-          onKeyDown={e => {
-            if (!e.nativeEvent.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              e.currentTarget.form?.requestSubmit();
-            }
-          }}/>
-        <div className="row"><small>{bot.provider} / {bot.model}</small>
-          <button className="primary" disabled={!draft.trim()}>依頼を確認 <Icon name="arrow"/></button>
+      <div className="composer">
+        <div className="sender">
+          <span className="line" title={providers[bot.provider] + ' · ' + bot.model}>
+            {bot.provider === 'mock' && <Icon name="local"/>}
+            {bot.provider === 'mock' ? 'ローカルデモ' : providers[bot.provider] + ' · ' + bot.model}
+          </span>
+          {bot.provider === 'mock' && <button className="small bare" disabled={delegates.length < 2}
+            title={delegates.length < 2 ? '他に Mock Bot が 2 体必要です' : delegates.map(item => item.name).join(' ＋ ')}
+            onClick={() => setReview('demo')}><Icon name="tree"/>並列委任デモ</button>}
         </div>
-      </form>
+        <form className="compose" onSubmit={e => { e.preventDefault(); if (ready) setReview('draft'); }}>
+          {!!recipients.length && <div className="recipients" title={destination}>
+            <Icon name="tree"/><span className="line">{recipients.map(item => item.name).join('、')} に委任</span>
+            <button className="bare" type="button" aria-label="委任先をすべて解除" onClick={() => setSelected?.([])}>
+              <Icon name="close"/>
+            </button>
+          </div>}
+          <textarea ref={composer} aria-label="メッセージ" placeholder={bot.name + ' にメッセージを送る…'}
+            maxLength={65536} value={draft} rows={3} onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => {
+              if (!e.nativeEvent.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}/>
+          {unavailable && <p role="alert">委任先が見つかりません。選び直してください。</p>}
+          {tooLarge && <p role="alert">委任先に送る文章の合計が 256 KiB を超えました。内容を短くするか委任先を減らしてください。</p>}
+          <div className="toolbar">
+            {setSelected && <DelegatePicker bots={candidates} selected={selected} onChange={setSelected}/>}
+            <kbd title="Command または Ctrl と Enter で依頼を確認">⌘ ↵</kbd>
+            <button className="primary" disabled={!ready}>依頼を確認 <Icon name="arrow"/></button>
+          </div>
+        </form>
+      </div>
       {review && <Approval title={bot.name + ' への依頼'} close={() => setReview(undefined)}
         detail={review === 'demo' ? demoPrompt + '\n\nローカルのみ · ' +
-          delegates.map(bot => bot.name).join(' と ') + ' に委任します。' : draft}
+          delegates.map(bot => bot.name).join(' と ') + ' に委任します。' : summary + draft}
         accept={async key => {
-          await api.startRun({ threadId: thread.thread.id, prompt: review === 'demo' ? demoPrompt : draft }, key);
+          await api.startRun({
+            threadId: thread.thread.id, prompt: review === 'demo' ? demoPrompt : draft,
+            ...(review === 'draft' && recipients.length && { childBotIds: recipients.map(item => item.id) }),
+          }, key);
           follow.current = true;
-          if (review === 'draft') setDraft('');
+          if (review === 'draft') {
+            setDraft('');
+            setSelected?.([]);
+          }
         }}/>}
     </section>
     <Tree thread={thread} bots={bots} createChildDraft={createChildDraft} revise={prompt => {
       if (draft && draft !== prompt && !window.confirm('編集中の下書きを隔離された依頼で置き換えますか？')) return;
+      setSelected?.([]);
       setDraft(prompt);
       composer.current?.focus();
     }} cancel={id => {
