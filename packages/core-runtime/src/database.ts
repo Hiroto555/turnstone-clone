@@ -4,7 +4,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OperationLedger } from '@turnstone/shared/operation-ledger';
 import {
-  IdempotencyKeySchema, RuntimeEventSchema, type ApiError, type RuntimeEvent,
+  IdempotencyKeySchema, MAX_FANOUT, RuntimeEventSchema, type ApiError, type RuntimeEvent,
 } from '@turnstone/shared';
 
 export function readSchema(): string {
@@ -138,7 +138,7 @@ export class Ledger {
     const hasElapsed = () => this.get("SELECT 1 FROM pragma_table_info('github_cooldowns') WHERE name='elapsed_until'");
     if (initialVersion === 2 && hasRecovery() && hasElapsed() && this.get(`SELECT count(*) n FROM sqlite_schema
       WHERE type='table' AND name IN ('routine_scans','github_cooldowns','legacy_routine_deadlines',
-        'routine_cadence','routine_detail_cursors')`)!.n === 5) return;
+        'routine_cadence','routine_detail_cursors','manual_delegations')`)!.n === 6) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const version = this.schemaVersion();
@@ -192,6 +192,14 @@ export class Ledger {
       this.db.exec(`CREATE TABLE IF NOT EXISTS routine_detail_cursors (
         routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
         after_pr INTEGER NOT NULL CHECK (after_pr BETWEEN 1 AND 9007199254740991)
+      ) STRICT`);
+      // The selection must survive a restart before the first worker claims the parent.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS manual_delegations (
+        parent_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0 AND ordinal < ${MAX_FANOUT}),
+        child_bot_id TEXT NOT NULL REFERENCES bots(id),
+        PRIMARY KEY (parent_run_id, ordinal),
+        UNIQUE (parent_run_id, child_bot_id)
       ) STRICT`);
       this.db.exec('COMMIT');
     } catch (error) {

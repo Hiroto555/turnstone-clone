@@ -24,14 +24,22 @@ export interface WorkerOptions {
   onCheckpoint?: (sample: WalSample) => void;
 }
 
-const mock: Provider = {
-  id: 'mock',
-  async *stream(input) {
-    const text = input.messages.at(-1)!.content;
-    yield { type: 'delta', text };
-    yield { type: 'done', text };
-  },
-};
+export function manualMockSummary(store: RuntimeStore, run: Run) {
+  if (!store.manualDelegation(run)) return;
+  const children = store.summaryChildren(run.id);
+  return ['委任結果', ...children.map(({ child }) => store.bot(child.botId).name + '：' + child.result)].join('\n');
+}
+
+function mock(store: RuntimeStore, run: Run): Provider {
+  return {
+    id: 'mock',
+    async *stream(input) {
+      const text = manualMockSummary(store, run) ?? input.messages.at(-1)!.content;
+      yield { type: 'delta', text };
+      yield { type: 'done', text };
+    },
+  };
+}
 
 type Terminal = Exclude<ProviderEvent, { type: 'delta' }>;
 type Active = { lease: Lease; abort: AbortController; finished: Promise<void> };
@@ -277,12 +285,15 @@ export class Worker {
     const children = this.store.summaryChildren(run.id);
     const routine = this.store.routineChild(run);
     if (!children.length) {
-      const step = routine ?? (run.parentRunId ? undefined : this.options.delegate?.(run));
+      const step = routine ?? this.store.manualDelegation(run)
+        ?? (run.parentRunId ? undefined : this.options.delegate?.(run));
       if (step) {
         await this.write(() => this.store.delegate(lease, step), signal);
         return;
       }
-      if (this.mcp && !(run.parentRunId && this.store.routineChild(this.store.getRun(run.parentRunId)))) {
+      // A prompt copied to selected bots is a model request, not a batch of tool writes.
+      const parent = this.mcp && run.parentRunId ? this.store.getRun(run.parentRunId) : undefined;
+      if (this.mcp && !(parent && (this.store.routineChild(parent) || this.store.manualDelegation(parent)))) {
         const plan = this.mcp.planWrite(Object.freeze(run));
         if (plan) {
           let operation;
@@ -303,7 +314,8 @@ export class Worker {
         }
       }
     }
-    const provider = this.options.providers?.find(p => p.id === bot.provider) ?? (bot.provider === 'mock' ? mock : undefined);
+    const provider = this.options.providers?.find(p => p.id === bot.provider)
+      ?? (bot.provider === 'mock' ? mock(this.store, run) : undefined);
     if (!provider) return { type: 'error', code: 'auth_required' };
     const messages: ProviderRequest['messages'] = [{ role: 'system', content: bot.instructions }];
     if (this.options.brain) {

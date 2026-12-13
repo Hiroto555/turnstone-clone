@@ -7,4 +7,4 @@ export { readSchema, RuntimeError, type WalSample } from './database.js';
 export { startRuntime, type RuntimeOptions } from './server.js';
 export type { McpRegistration } from '@turnstone/shared/operation-ledger';
 export { RuntimeStore, StaleLease, type Step } from './store.js';
-export { Worker, type WorkerOptions } from './worker.js';
+export { Worker, manualMockSummary, type WorkerOptions } from './worker.js';

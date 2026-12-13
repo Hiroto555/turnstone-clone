@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { BrainCommitSchema, BrainResultSchema, BrainScopeSchema, BrainSnapshotSchema } from './brain.js';
 import {
-  BotInputSchema, BotSchema, DelegationSchema, IdSchema, MessageSchema,
+  BotInputSchema, BotSchema, DelegationSchema, IdSchema, MAX_FANOUT, MessageSchema,
   RunInputSchema, RunSchema, RunStatusSchema, ThreadSchema, TimestampSchema,
 } from './domain.js';
 import { RoutineInputSchema, RoutineSchema } from './providers.js';
@@ -60,7 +60,14 @@ export const http = {
       cursor: z.int().nonnegative(),
     }),
   },
-  startRun: { method: 'POST', path: '/v1/runs', input: RunInputSchema, output: RunSchema },
+  startRun: {
+    method: 'POST', path: '/v1/runs',
+    input: RunInputSchema.extend({
+      childBotIds: z.array(IdSchema).min(1).max(MAX_FANOUT)
+        .refine(ids => new Set(ids).size === ids.length).optional(),
+    }),
+    output: RunSchema,
+  },
   getRun: { method: 'GET', path: '/v1/runs', input: run, output: RunSchema },
   cancelRun: { method: 'POST', path: '/v1/runs/cancel', input: run, output: RunSchema },
   readBrain: { method: 'GET', path: '/v1/brain', input: BrainScopeSchema, output: BrainSnapshotSchema },

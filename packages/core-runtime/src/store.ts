@@ -4,14 +4,13 @@ import {
   MAX_RETRY_AFTER_MS, RunSchema, canTransition, http,
   type ApiInput, type GenerationDelegation, type Lease, type Run, type RunStatus,
 } from '@turnstone/shared';
-import { delegations } from './catalog.js';
+import { delegations, fanoutInputBytes } from './catalog.js';
 import { RuntimeError, hash, mask } from './database.js';
 import { Services } from './services.js';
 
 export type Step = { stepKey: string; childBotId: string; prompt: string };
 
 const crashWindowMs = 5 * 60_000;
-const fanoutInputBytes = 256 * 1024;
 
 // A sibling can fail while this child awaits approval on a different Core.
 // Recheck the same path at dispatch and commit, before reconcile cancels the tree.

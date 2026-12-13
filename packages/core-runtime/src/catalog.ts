@@ -5,6 +5,7 @@ import {
 } from '@turnstone/shared';
 import { Ledger, RuntimeError, hash, mask, turnOrigin } from './database.js';
 
+export const fanoutInputBytes = 256 * 1024;
 const runs = `SELECT id, thread_id threadId, bot_id botId, parent_run_id parentRunId, prompt,
   status, attempt, available_at availableAt, result, error_code errorCode, created_at createdAt,
   updated_at updatedAt FROM runs`;
@@ -90,8 +91,27 @@ export class Catalog extends Ledger {
 
   startRun(key: string, input: ApiInput<'startRun'>) {
     const value = http.startRun.input.parse(input);
-    return this.once('startRun', key, hash(value), RunSchema, now =>
-      this.enqueue(value.threadId, this.thread(value.threadId).botId, { origin: 'manual' }, value.prompt, now));
+    return this.once('startRun', key, hash(value), RunSchema, now => {
+      const { threadId, prompt, childBotIds } = value;
+      const parent = this.enqueue(threadId, this.thread(threadId).botId, { origin: 'manual' }, prompt, now);
+      if (!childBotIds) return parent;
+      if (childBotIds.includes(parent.botId) || Buffer.byteLength(parent.prompt) * childBotIds.length > fanoutInputBytes)
+        throw new RuntimeError('invalid_request');
+      for (const [ordinal, id] of childBotIds.entries()) {
+        this.bot(id);
+        this.run('INSERT INTO manual_delegations VALUES (?,?,?)', parent.id, ordinal, id);
+      }
+      return parent;
+    });
+  }
+
+  manualDelegation(run: Run) {
+    if (run.parentRunId) return;
+    const rows = this.db.prepare(`SELECT ordinal, child_bot_id FROM manual_delegations
+      WHERE parent_run_id=? ORDER BY ordinal`).all(run.id);
+    if (rows.length) return rows.map(row => ({
+      stepKey: 'manual-' + row.ordinal, childBotId: String(row.child_bot_id), prompt: run.prompt,
+    }));
   }
 
   protected enqueue(threadId: string, botId: string, source: { origin: 'manual' | 'routine' } | { parentId: string },

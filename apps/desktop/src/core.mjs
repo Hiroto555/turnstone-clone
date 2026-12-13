@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderEventSchema, PullRequestSchema } from '@turnstone/shared';
-import { RuntimeStore, startRuntime } from '../../../packages/core-runtime/dist/index.js';
+import { RuntimeStore, manualMockSummary, startRuntime } from '../../../packages/core-runtime/dist/index.js';
 import { createBrainStore } from '../../../packages/brain/dist/index.js';
 import {
   GitHubCooldownError, GitHubDetailNotFoundError, ProviderError, PullRequestScheduler,
@@ -105,15 +105,18 @@ const mock = {
   id: 'mock',
   async *stream(input, signal) {
     const run = store.getRun(input.runId);
-    let text = input.messages.at(-1).content;
-    if (run.parentRunId && store.getRun(run.parentRunId).prompt === demoPrompt) {
-      const review = reviews.find(item => item.prompt === run.prompt);
+    const summary = manualMockSummary(store, run);
+    let text = summary ?? input.messages.at(-1).content;
+    if (run.parentRunId) {
+      const parent = store.getRun(run.parentRunId);
+      const review = parent.prompt === demoPrompt && !store.manualDelegation(parent)
+        && reviews.find(item => item.prompt === run.prompt);
       if (review) {
         // Stagger local responses so the partial join is visible and cancellable.
         await delay(review.stepKey === 'usability' ? 5000 : 3000, undefined, { signal });
         text = review.result;
       }
-    } else if (run.prompt === demoPrompt) {
+    } else if (!summary && run.prompt === demoPrompt) {
       const children = store.summaryChildren(run.id);
       text = children.length
         ? ['レビュー結果', ...children.map(({ child }) => child.result)].join('\n')
