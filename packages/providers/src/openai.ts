@@ -58,12 +58,14 @@ export class OpenAIProvider extends StreamingProvider {
         case 'response.completed': {
           const result = object(event.response);
           if (result.status !== 'completed') invalid();
-          if (Array.isArray(result.output)) {
+          if (result.output !== undefined) {
+            if (!Array.isArray(result.output)) invalid();
             let final = '';
             for (const item of result.output.map(object)) {
               if (item.type !== 'message') continue;
               if (!Array.isArray(item.content)) invalid();
               for (const part of item.content.map(object)) {
+                if (part.type !== 'output_text' && part.type !== 'refusal') invalid();
                 const value = part.type === 'refusal' ? part.refusal : part.text;
                 if (typeof value !== 'string') invalid();
                 final += value;
