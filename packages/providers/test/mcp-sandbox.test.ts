@@ -1,3 +1,4 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   McpSandbox, OperationLedger, operationId, type McpApproval, type McpOptions, type McpTransport,
 } from '../src/index.js';
+import { reap } from '../src/process-group.js';
 
 const signal = new AbortController().signal;
 const secret = 'vault-canary';
@@ -299,6 +301,25 @@ it.skipIf(process.platform === 'win32')('drains an in-flight stdio write before 
   expect((await pending).state).toBe('uncertain');
 });
 
+it.skipIf(process.platform === 'win32')('waits through transient EPERM after a wrapper has already closed', async () => {
+  const child = { pid: 42 } as ChildProcessWithoutNullStreams;
+  const kill = vi.spyOn(process, 'kill')
+    .mockReturnValueOnce(true)
+    .mockImplementationOnce(() => { throw Object.assign(new Error(), { code: 'EPERM' }); })
+    .mockImplementation(() => { throw Object.assign(new Error(), { code: 'ESRCH' }); });
+  await reap(child, Promise.resolve());
+  expect(kill.mock.calls).toEqual([[-42, 'SIGTERM'], [-42, 0], [-42, 0]]);
+});
+
+it.skipIf(process.platform === 'win32')('keeps a group with inconclusive probes fenced at the deadline', async () => {
+  const child = { pid: 42 } as ChildProcessWithoutNullStreams;
+  const kill = vi.spyOn(process, 'kill')
+    .mockReturnValueOnce(true)
+    .mockImplementation(() => { throw Object.assign(new Error(), { code: 'EPERM' }); });
+  await expect(reap(child, Promise.resolve())).rejects.toThrow('timeout');
+  expect(kill.mock.calls.slice(1).every(([pid, signal]) => pid === -42 && signal === 0)).toBe(true);
+});
+
 it.skipIf(process.platform === 'win32').each(['crash', 'flood', 'oversize', 'reverse', 'wrapper'])(
   'isolates stdio %s and reaps the whole group without disrupting another server', async mode => {
     const host = sandbox(stdio(mode));
@@ -309,5 +330,5 @@ it.skipIf(process.platform === 'win32').each(['crash', 'flood', 'oversize', 'rev
     expect(result.state).toBe('uncertain');
     expect(independent).toEqual({ title: '東京' });
     const { pid } = JSON.parse(readFileSync(join(dir, mode + '.capture'), 'utf8'));
-    expect(() => process.kill(-pid, 0)).toThrow();
+    expect(() => process.kill(-pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
   });

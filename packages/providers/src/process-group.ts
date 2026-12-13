@@ -3,12 +3,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderError } from './stream.js';
 
 function signalOwner(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals | 0) {
-  if (!child.pid) return false;
+  if (!child.pid) return 'gone';
   try {
-    if (process.platform !== 'win32') return process.kill(-child.pid, signal);
-    return child.exitCode === null && !child.signalCode && child.kill(signal);
+    if (process.platform !== 'win32') {
+      process.kill(-child.pid, signal);
+      return 'present';
+    }
+    return child.exitCode === null && !child.signalCode && child.kill(signal) ? 'present' : 'gone';
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return 'gone';
+    // Darwin can briefly report EPERM while the last group member exits.
+    // It neither proves the group is gone nor permits another signal.
+    if (code === 'EPERM') return 'unknown';
     throw new ProviderError('unavailable');
   }
 }
@@ -20,17 +27,22 @@ function grace(closed: Promise<void>, ms: number) {
   });
 }
 
-export async function reap(child: ChildProcessWithoutNullStreams, closed: Promise<void>) {
-  await grace(closed, 150);
-  if (signalOwner(child, 'SIGTERM')) {
-    await grace(closed, 300);
-    signalOwner(child, 'SIGKILL');
-  }
-  // A wrapper may exit before its process group. Never release an unconfirmed profile.
-  const deadline = performance.now() + 1_000;
-  if (!await grace(closed, 1_000)) throw new ProviderError('timeout');
-  while (signalOwner(child, 0)) {
-    if (performance.now() >= deadline) throw new ProviderError('timeout');
+async function groupExited(child: ChildProcessWithoutNullStreams, closed: Promise<void>, ms: number) {
+  const deadline = performance.now() + ms;
+  if (!await grace(closed, ms)) return false;
+  while (signalOwner(child, 0) !== 'gone') {
+    if (performance.now() >= deadline) return false;
     await delay(10);
   }
+  return true;
+}
+
+export async function reap(child: ChildProcessWithoutNullStreams, closed: Promise<void>) {
+  await grace(closed, 150);
+  if (signalOwner(child, 'SIGTERM') === 'present') {
+    // A wrapper may already be closed. Give its descendants the same grace period.
+    if (await groupExited(child, closed, 300)) return;
+    if (signalOwner(child, 0) === 'present') signalOwner(child, 'SIGKILL');
+  }
+  if (!await groupExited(child, closed, 1_000)) throw new ProviderError('timeout');
 }
