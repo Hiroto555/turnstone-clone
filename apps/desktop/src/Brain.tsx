@@ -254,6 +254,6 @@ export function Brain({ api, bot }: { api: WorkspaceBridge; bot?: Bot | undefine
       {bot && <button aria-pressed={personal} onClick={() => setPersonal(true)}>{bot.name} の記憶</button>}
     </div>
     <div hidden={personal}><FileEditor api={api} scope={{ kind: 'shared' }}/></div>
-    {bot && <div hidden={!personal}><FileEditor api={api} scope={{ kind: 'bot', botId: bot.id }}/></div>}
+    {bot && <div hidden={!personal}><FileEditor key={bot.id} api={api} scope={{ kind: 'bot', botId: bot.id }}/></div>}
   </div></section>;
 }

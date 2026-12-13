@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 import { demoPrompt } from '../../apps/desktop/src/parallelDemo.js';
-import { answers, approve, button, message, test } from './desktop.js';
+import { addBot, answers, approve, button, message, test } from './desktop.js';
 import { services } from './providers.js';
 
 test('first launch creates an idle local demo team and only an approved demo starts the two reviews',
@@ -60,4 +60,63 @@ test('resuming interrupted setup reuses the three bots and creates just the miss
   await page.reload();
   await expect(message(page)).toHaveValue('');
   await expect(button(page, '準備を再開')).toHaveCount(0);
+});
+
+test('a local bot added between interrupted setup and retry does not replace either approved reviewer',
+  async ({ app, page }) => {
+    await app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0]!.webContents.ipc.handleOnce('turnstone:createThread', () => {
+        throw new Error('Interrupted setup');
+      });
+    });
+    await button(page, 'デモチームを作成').click();
+    await expect(button(page, '準備を再開')).toBeVisible();
+    await addBot(page, '追加 Bot');
+    await button(page, '準備を再開').click();
+    await button(page, '並列委任デモ').click();
+    const approval = page.getByRole('dialog');
+    await expect(approval).toContainText('操作性担当 と 復旧担当');
+    await expect(approval).not.toContainText('追加 Bot');
+    await approve(page);
+    await expect(answers(page)).toHaveText([/レビュー結果/]);
+    const { bots, runs } = await page.evaluate(async () => {
+      const api = window.turnstone!;
+      const [thread] = await api.listThreads({});
+      return { bots: await api.listBots({}), runs: (await api.getThread({ threadId: thread!.id })).runs };
+    });
+    expect(bots.map(bot => bot.name)).toEqual(['まとめ役', '操作性担当', '復旧担当', '追加 Bot']);
+    expect(runs).toMatchObject(bots.slice(0, 3).map(bot => ({ botId: bot.id, status: 'succeeded' })));
+  });
+
+test('finishing setup in the background leaves an in-progress shared Brain edit open', async ({ app, page }) => {
+  const gate = await app.evaluateHandle(() => {
+    const local = globalThis.fetch;
+    let release!: () => void;
+    const block = new Promise<void>(resolve => { release = resolve; });
+    let pending = false;
+    globalThis.fetch = async (input, options) => {
+      const response = await local(input, options);
+      if (options?.method === 'POST' && new URL(String(input)).pathname === '/v1/threads') {
+        pending = true;
+        await block;
+      }
+      return response;
+    };
+    return { pending: () => pending, finish() { globalThis.fetch = local; release(); } };
+  });
+  try {
+    await button(page, 'デモチームを作成').click();
+    await expect.poll(() => gate.evaluate(g => g.pending())).toBe(true);
+    await button(page, 'Brain').click();
+    await button(page, '項目を追加').click();
+    const draft = page.getByRole('textbox', { name: '記憶 1' });
+    await draft.fill('チーム共通のメモ');
+    await gate.evaluate(g => g.finish());
+    await expect(button(page, '復旧担当')).toBeVisible();
+    await expect(button(page, 'Bot を追加')).toBeEnabled();
+    await expect(draft).toHaveValue('チーム共通のメモ');
+    await expect(button(page, '変更を保存')).toBeEnabled();
+  } finally {
+    await gate.evaluate(g => g.finish());
+  }
 });

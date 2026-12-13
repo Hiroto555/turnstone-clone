@@ -90,6 +90,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [refresh, reload] = useState(0);
   const [expanded, expand] = useState(false);
   const [showTree, setShowTree] = useState(true);
+  const focusDemoWhenReady = useRef(false);
   const menu = useRef<HTMLButtonElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   const bot = bots.find(item => item.id === botId) ?? bots[0];
@@ -185,11 +186,13 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     window.confirm('未保存の変更や競合した下書きを破棄しますか？');
   const navigate = (next: Page) => {
     if (page !== next && !canLeave()) return;
+    if (next !== page) focusDemoWhenReady.current = false;
     setPage(next);
     expand(false);
   };
   const choose = (id: string) => {
     if (!canLeave()) return;
+    focusDemoWhenReady.current = false;
     selectBot(id);
     setPage('chat');
     expand(false);
@@ -215,16 +218,23 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     setBusy(true);
     setDemoFailed(false);
     pendingDemo(true);
+    // Leave a dirty editor only at the point the user agreed to leave it.
+    // A subsequent navigation takes priority over opening the completed demo.
+    setPage('chat');
+    focusDemoWhenReady.current = true;
     try {
-      const { bots: team, thread } = await createDemoTeam(api);
-      setBots(all => [...new Map([...all, ...team].map(item => [item.id, item])).values()]);
+      const { thread } = await createDemoTeam(api);
+      // The Core chooses reviewers in catalog order. A retry can discover
+      // bots that predate some of those already visible in this window.
+      setBots(await api.listBots({}));
       setThreads(all => [thread, ...all.filter(t => t.id !== thread.id)]);
-      selectThread(thread.botId, thread.id);
-      selectBot(thread.botId);
-      setPage('chat');
+      if (focusDemoWhenReady.current) {
+        selectThread(thread.botId, thread.id);
+        selectBot(thread.botId);
+      }
       pendingDemo(false);
     } catch { setDemoFailed(true); }
-    finally { setBusy(false); }
+    finally { focusDemoWhenReady.current = false; setBusy(false); }
   };
   const status = !api ? 'offline' : online && selected ? connection : catalog;
   const statusText = { offline: '未接続', live: '接続済み', connecting: '接続中', reconnecting: '再接続中' };
@@ -263,7 +273,11 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         {bot && page !== 'settings' && <><Icon name="chevron"/><b className="line" title={bot.name}>{bot.name}</b></>}
         {bot && (page === 'chat' || page === 'routines') && <div className="actions">
           {!!owned.length && <select aria-label="スレッド" value={selected?.id}
-            onChange={e => { if (canLeave()) selectThread(bot.id, e.target.value); }}>
+            onChange={e => {
+              if (!canLeave()) return;
+              focusDemoWhenReady.current = false;
+              selectThread(bot.id, e.target.value);
+            }}>
             {owned.map((t, index) => <option key={t.id} value={t.id}>#{owned.length - index} · {time(t.createdAt)}</option>)}
           </select>}
           <button onClick={addThread} disabled={busy || !online}><Icon name="plus"/>新規スレッド</button>
@@ -291,7 +305,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
           {api && <button onClick={retry}>再接続</button>}
         </div>}
       {api && page === 'settings' ? <Settings api={api}/>
-        : api && page === 'brain' ? <Brain key={bot?.id} bot={bot} api={api}/>
+        : api && page === 'brain' ? <Brain bot={bot} api={api}/>
         : api && thread && bot ? page === 'routines'
           ? <Routines thread={thread} api={api} bots={bots} openChat={() => navigate('chat')} key={thread.thread.id}/>
           : <Chat thread={thread} api={api} bot={bot} bots={bots} key={thread.thread.id}
