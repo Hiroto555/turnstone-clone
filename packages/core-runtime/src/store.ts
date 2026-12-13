@@ -13,6 +13,20 @@ export type Step = { stepKey: string; childBotId: string; prompt: string };
 const crashWindowMs = 5 * 60_000;
 const fanoutInputBytes = 256 * 1024;
 
+// A sibling can fail while this child awaits approval on a different Core.
+// Recheck the same path at dispatch and commit, before reconcile cancels the tree.
+const liveBranch = `(r.parent_run_id IS NULL OR NOT EXISTS (
+  WITH RECURSIVE path(id,parent) AS (
+    SELECT r.id,r.parent_run_id UNION SELECT p.id,p.parent_run_id FROM path JOIN runs p ON p.id=path.parent
+  )
+  SELECT 1 FROM path WHERE parent IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM delegations d JOIN open_fanouts f ON f.parent_run_id=d.parent_run_id
+      AND f.generation=d.parent_generation
+    WHERE d.child_run_id=path.id AND d.resolved_at IS NULL AND NOT EXISTS (
+      SELECT 1 FROM delegations s JOIN runs c ON c.id=s.child_run_id
+      WHERE s.parent_run_id=f.parent_run_id AND s.parent_generation=f.generation
+        AND c.status IN ('failed','cancelled')))))`;
+
 function processExited(pid: number) {
   try {
     process.kill(pid, 0);
@@ -31,6 +45,10 @@ export class StaleLease extends RuntimeError {
 
 export class RuntimeStore extends Services {
   readonly leaseMs: number;
+  // Every streamed delta checks this predicate, so compile the recursive query once per store.
+  private readonly liveLease = this.db.prepare(`SELECT 1 FROM leases l JOIN runs r
+    ON r.id=l.run_id AND r.attempt=l.attempt
+    WHERE l.run_id=? AND l.owner=? AND l.attempt=? AND l.expires_at>? AND r.status='running' AND ${liveBranch}`);
 
   constructor(path: string, leaseMs = 30_000, desktop?: { mainPid: number }) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 3 || leaseMs > 2_147_483_647)
@@ -44,12 +62,15 @@ export class RuntimeStore extends Services {
     if (!registration) return;
     // Fence a concurrent cancellation between the sandbox's last check and its INSERT.
     this.db.exec(`CREATE TEMP TRIGGER require_live_attempt BEFORE INSERT ON external_operations
-      WHEN NOT EXISTS (SELECT 1 FROM leases WHERE run_id=NEW.run_id AND attempt=NEW.attempt)
+      WHEN NOT EXISTS (SELECT 1 FROM leases l JOIN runs r ON r.id=l.run_id
+        WHERE l.run_id=NEW.run_id AND l.attempt=NEW.attempt AND ${liveBranch})
       BEGIN SELECT RAISE(ABORT, 'stale_attempt'); END`);
     const sandbox = registration.sandbox({
       ledger: this.operations, knownSecrets: this.knownSecrets,
-      isCurrent: (runId, attempt) => !!this.get(`SELECT 1 FROM leases l JOIN lease_processes p USING(run_id)
-        WHERE run_id=? AND attempt=? AND generation=? AND expires_at>?`, runId, attempt, this.generation, this.now()),
+      isCurrent: (runId, attempt) => this.transaction(now => this.canClaim() && !!this.get(
+        `SELECT 1 FROM leases l JOIN lease_processes p USING(run_id) JOIN runs r ON r.id=l.run_id
+         WHERE l.run_id=? AND l.attempt=? AND p.generation=? AND l.expires_at>? AND ${liveBranch}`,
+        runId, attempt, this.generation, now), true),
     });
     return { sandbox, planWrite: registration.planWrite };
   }
@@ -112,17 +133,7 @@ export class RuntimeStore extends Services {
         FROM crash_recoveries c WHERE c.run_id=r.id AND c.recovered_at>? AND c.recovered_at<=?) isolated
         FROM runs r WHERE status='queued' AND available_at<=?
         AND (? IS NULL OR r.id=?)
-        AND (parent_run_id IS NULL OR NOT EXISTS (
-          WITH RECURSIVE path(id,parent) AS (
-            SELECT r.id,r.parent_run_id UNION SELECT p.id,p.parent_run_id FROM path JOIN runs p ON p.id=path.parent
-          )
-          SELECT 1 FROM path WHERE parent IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM delegations d JOIN open_fanouts f ON f.parent_run_id=d.parent_run_id
-              AND f.generation=d.parent_generation
-            WHERE d.child_run_id=path.id AND d.resolved_at IS NULL AND NOT EXISTS (
-              SELECT 1 FROM delegations s JOIN runs c ON c.id=s.child_run_id
-              WHERE s.parent_run_id=f.parent_run_id AND s.parent_generation=f.generation
-                AND c.status IN ('failed','cancelled')))))
+        AND ${liveBranch}
         AND NOT EXISTS (SELECT 1 FROM fanouts WHERE parent_run_id=r.id AND joined_at IS NULL)
         ORDER BY available_at,rowid LIMIT 1`, now - crashWindowMs, now, now, runId ?? null, runId ?? null);
       if (!row) return;
@@ -143,9 +154,7 @@ export class RuntimeStore extends Services {
     if (!this.canClaim() && !(draining && this.get(
       'SELECT 1 FROM lease_processes WHERE run_id=? AND generation=?', lease.runId, this.generation,
     ))) throw new StaleLease();
-    if (!this.get(`SELECT 1 FROM leases l JOIN runs r ON r.id=l.run_id AND r.attempt=l.attempt
-      WHERE l.run_id=? AND l.owner=? AND l.attempt=? AND l.expires_at>? AND r.status='running'`,
-      lease.runId, lease.owner, lease.attempt, now)) throw new StaleLease();
+    if (!this.liveLease.get(lease.runId, lease.owner, lease.attempt, now)) throw new StaleLease();
     return this.getRun(lease.runId);
   }
 
