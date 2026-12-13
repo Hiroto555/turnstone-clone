@@ -5,6 +5,7 @@ import { build } from 'vite';
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { database, profile } from '../../../packages/core-runtime/test/fixtures.js';
 import { RuntimeStore } from '../../../packages/core-runtime/src/store.js';
+import { GitHubPullRequestReader } from '../../../packages/providers/src/github.js';
 import { Vault } from '../src/auth.js';
 
 let script: string;
@@ -65,5 +66,25 @@ describe.each(['vault', 'sqlite'])('GitHub deadlines using %s', adapter => {
     gate.extend(connection, 300, { boot: second, until: 50 });
     expect(gate.readElapsed(connection, second)).toBe(50);
     expect(gate.read(connection)).toBe(600);
+  });
+
+  it('keeps the wall floor across a rollback and discards a prior boot’s elapsed clock', async () => {
+    const dir = profile();
+    const store = new RuntimeStore(join(dir, 'runtime.sqlite'));
+    onTestFinished(() => store.close());
+    const cooldown = adapter === 'vault' ? new Vault(dir, {} as never).githubCooldown : store.routines.githubCooldown;
+    let requests = 0;
+    const read = (now: number, elapsed: number, bootId: string) => new GitHubPullRequestReader({
+      now: () => now, elapsed: () => elapsed, bootId, cooldown, token: async () => 'synthetic',
+      async fetch() {
+        return ++requests === 1 ? new Response(null, { status: 429, headers: { 'retry-after': '1' } }) : Response.json([]);
+      },
+    }).listOpen('example/repo', new AbortController().signal).next();
+    await expect(read(10_000, 300_000, 'first')).rejects.toMatchObject({ retryAfterMs: 1000 });
+    await expect(read(9_000, 301_000, 'first')).rejects.toMatchObject({ retryAfterMs: 2000, blockedUntil: 11_000 });
+    await expect(read(10_999, 100, 'second')).rejects.toMatchObject({ retryAfterMs: 1 });
+    expect(requests).toBe(1);
+    await expect(read(11_000, 101, 'second')).resolves.toMatchObject({ done: true });
+    expect(requests).toBe(2);
   });
 });

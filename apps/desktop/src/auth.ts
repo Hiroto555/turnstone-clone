@@ -95,9 +95,10 @@ export class Vault {
     },
     extend: (connection: string, until: number, timer?: { boot: string; until: number }) => {
       if (!Number.isSafeInteger(until) || until < 0) throw new Error('Unavailable');
+      if (timer && (!/^[a-f0-9]{64}$/.test(timer.boot) ||
+          !Number.isSafeInteger(timer.until) || timer.until < 0)) throw new Error('Unavailable');
       if (until > this.githubCooldown.read(connection)) this.replace(this.deadlineFile(connection), Buffer.from(String(until)));
       if (timer && timer.until > this.githubCooldown.readElapsed(connection, timer.boot)) {
-        if (!/^[a-f0-9]{64}$/.test(timer.boot) || !Number.isSafeInteger(timer.until)) throw new Error('Unavailable');
         this.replace(this.deadlineFile(connection) + '.clock', Buffer.from(timer.boot + ':' + timer.until));
       }
     },

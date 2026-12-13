@@ -25,18 +25,18 @@ export interface GitHubCooldown {
 
 // Only compare hrtime across processes when the kernel confirms the same boot.
 // A wall-derived boot time changes precisely when this extra guard is needed.
-let boot: string | null | undefined;
+let cachedBoot: string | null | undefined;
 function systemBoot(): string | null {
-  if (boot !== undefined) return boot;
+  if (cachedBoot !== undefined) return cachedBoot;
   try {
     const id = process.platform === 'linux' ? readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
       : process.platform === 'darwin' ? execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
         encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500,
       }) : '';
     const uuid = id.trim().toLowerCase();
-    if (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(uuid)) return boot = uuid;
+    if (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(uuid)) return cachedBoot = uuid;
   } catch { /* A restricted environment can still use the wall and process deadlines. */ }
-  return boot = null;
+  return cachedBoot = null;
 }
 
 type Limit = { wall: number; elapsed: number; cleanup?: NodeJS.Timeout };
@@ -181,7 +181,8 @@ export class GitHubPullRequestReader implements GitHubReader {
   private checkLimit({ connection, cooldown, limits, key, boot }: Gate) {
     const local = limits.get(key);
     const wall = Math.max(local?.wall ?? 0, cooldown?.read(connection) ?? 0);
-    const elapsed = Math.max(local?.elapsed ?? 0, boot ? cooldown?.readElapsed?.(connection, boot) ?? 0 : 0);
+    const persisted = boot && wall > 0 ? cooldown?.readElapsed?.(connection, boot) : undefined;
+    const elapsed = Math.max(local?.elapsed ?? 0, persisted ?? 0);
     const now = this.now();
     const wait = Math.ceil(Math.max(wall - now, elapsed - this.elapsed()));
     // A local recheck is not a new server response. Never project elapsed time
