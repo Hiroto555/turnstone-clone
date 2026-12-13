@@ -52,12 +52,14 @@ export function updateThread(state: Conversation, event: RuntimeEvent): Conversa
   return next;
 }
 
-export function useThread(api: WorkspaceBridge | undefined, id: string | undefined) {
+export function useThread(api: WorkspaceBridge | undefined, id: string | undefined, refresh: number) {
   const [thread, setThread] = useState<Conversation>();
   const [connection, setConnection] = useState<Connection>('connecting');
   useEffect(() => {
     setConnection('connecting');
-    setThread(undefined);
+    // Manual retry also needs to re-establish a rejected subscription. Keep
+    // the composer mounted for the same thread while fetching its snapshot.
+    setThread(current => current?.thread.id === id ? current : undefined);
     if (!api || !id) return;
     const bridge = api;
     const threadId = id;
@@ -121,6 +123,8 @@ export function useThread(api: WorkspaceBridge | undefined, id: string | undefin
       clearTimeout(retry);
       timers.forEach(timer => clearTimeout(timer));
     };
-  }, [api, id]);
-  return { thread: thread?.thread.id === id ? thread : undefined, connection };
+  }, [api, id, refresh]);
+  const visible = thread?.thread.id === id ? thread : undefined;
+  const status: Connection = !visible && connection === 'live' ? 'connecting' : connection;
+  return { thread: visible, connection: status };
 }

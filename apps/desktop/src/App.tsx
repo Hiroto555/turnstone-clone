@@ -1,6 +1,6 @@
 import type { Bot, ProviderId, Run, Thread } from '@turnstone/shared';
 import { useEffect, useState } from 'react';
-import type { WorkspaceBridge } from './bridge.js';
+import type { Connection, WorkspaceBridge } from './bridge.js';
 import { Brain } from './Brain.js';
 import { Chat } from './Chat.js';
 import { Routines } from './Routines.js';
@@ -69,14 +69,15 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
-  const [online, setOnline] = useState<boolean>();
+  const [catalog, setCatalog] = useState<Connection | 'offline'>('connecting');
+  const online = catalog === 'live';
   const [version, setVersion] = useState('');
   const [refresh, reload] = useState(0);
   const [expanded, expand] = useState(false);
   const bot = bots.find(item => item.id === botId) ?? bots[0];
-  const owned = threads.filter(t => t.botId === bot?.id).sort((a, b) => b.createdAt - a.createdAt);
+  const owned = threads.filter(t => t.botId === bot?.id);
   const selected = owned.find(t => t.id === selectedThreads.get(t.botId)) ?? owned[0];
-  const { thread, connection } = useThread(api, selected?.id);
+  const { thread, connection } = useThread(api, selected?.id, refresh);
 
   const selectThread = (botId: string, threadId: string) =>
     setSelectedThreads(current => new Map(current).set(botId, threadId));
@@ -99,7 +100,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         setVersion(info.version);
         if (info.core === 'stopped' || info.core === 'starting') {
           loaded = false;
-          setOnline(info.core === 'stopped' ? false : undefined);
+          setCatalog(info.core === 'stopped' ? 'offline' : 'connecting');
           if (info.core === 'starting') timer = window.setTimeout(connect, 750);
           return;
         }
@@ -109,14 +110,26 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
         }
         const [bots, threads] = await Promise.all([api.listBots({}), api.listThreads({})]);
         if (stopped) return;
+        const newestFirst = threads.toSorted((a, b) => b.createdAt - a.createdAt);
         setBots(bots);
-        setThreads(threads);
-        setOnline(true);
+        setThreads(newestFirst);
+        // Remember even the initial default. A newly discovered thread must not
+        // take focus away from the draft the user was editing before reconnect.
+        setSelectedThreads(current => {
+          const next = new Map<string, string>();
+          for (const { botId, id } of newestFirst) {
+            if (!next.has(botId) || current.get(botId) === id) next.set(botId, id);
+          }
+          return next;
+        });
+        setCatalog('live');
         loaded = true;
         timer = window.setTimeout(connect, 5000);
       } catch {
         if (stopped) return;
-        setOnline(false);
+        // A failed probe invalidates the fast path as well as the status badge.
+        loaded = false;
+        setCatalog('reconnecting');
         timer = window.setTimeout(connect, 3000);
       }
     };
@@ -153,7 +166,7 @@ export function App({ api = typeof window === 'undefined' ? undefined : window.t
     finally { setBusy(false); }
   };
   const addThread = () => createThread();
-  const status = !api || online === false ? 'offline' : !online ? 'connecting' : selected ? connection : 'live';
+  const status = !api ? 'offline' : online && selected ? connection : catalog;
   const statusText = { offline: '未接続', live: '接続済み', connecting: '接続中', reconnecting: '再接続中' };
   const retry = () => {
     if (api) void api.retryCore().catch(() => {}).finally(() => reload(n => n + 1));
