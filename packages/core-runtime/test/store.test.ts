@@ -102,6 +102,8 @@ it('rejects stale due rows and late results even when both scans have identical 
   expect(fresh.nextRunAt).toBe(old.nextRunAt);
   expect(reopened.routines.claim(due, 61_000)).toBe(false);
   expect(reopened.routines.enqueue(old, 42, 'stale')).toBe(false);
+  reopened.routines.detailCursor.stopAfter(old, 42);
+  expect(other.routines.detailCursor.read(fresh)).toBeUndefined();
   reopened.routines.success(old, 1000);
   reopened.routines.defer(old, 180_000);
   expect(other.getThread(threadId).runs).toEqual([]);
@@ -117,8 +119,42 @@ it('rejects stale due rows and late results even when both scans have identical 
   if (!next) throw new Error('retry failed');
   expect(next.generation).toBeGreaterThan(fresh.generation);
   other.routines.success(next, 120_000);
+  reopened.routines.detailCursor.stopAfter(next, 43);
+  expect(other.routines.detailCursor.read(next)).toBeUndefined();
   expect(reopened.routines.enqueue(next, 43, 'after success')).toBe(false);
   expect(reopened.listRoutines()).toEqual([{ ...saved, nextRunAt: 180_000, lastSuccessAt: 120_000 }]);
+});
+
+it('migrates the detail cursor independently and fences it per routine, not per repository', () => {
+  const dir = profile();
+  const path = join(dir, 'runtime.sqlite');
+  const old = new RuntimeStore(path);
+  const { threadId, child } = seed(old);
+  const input = { threadId, childBotId: child.id, repository: 'org/repo', enabled: true, intervalMs: 60_000 };
+  const first = old.createRoutine('first', input);
+  const second = old.createRoutine('second', input);
+  old.close();
+  const db = database(dir);
+  db.exec('DROP TABLE routine_detail_cursors');
+  const store = new RuntimeStore(path);
+  onTestFinished(() => store.close());
+  expect(store.listRoutines()).toEqual([first, second]);
+  const { due, claim, detailCursor, success } = store.routines;
+  const at = second.nextRunAt;
+  const [a, b] = due(at).map(row => claim(row, at + input.intervalMs));
+  if (!a || !b) throw new Error('claim failed');
+  detailCursor.stopAfter(a, 4);
+  detailCursor.stopAfter(a, 5);
+  success(a, at);
+  expect(detailCursor.read(a)).toBe(4);
+  expect(detailCursor.read(b)).toBeUndefined();
+  expect(store.listRoutines()[0]?.lastSuccessAt).toBeNull();
+  const next = claim(due(a.nextRunAt)[0]!, a.nextRunAt + input.intervalMs);
+  if (!next) throw new Error('claim failed');
+  expect(detailCursor.read(next)).toBe(4);
+  success(next, a.nextRunAt);
+  expect(detailCursor.read(next)).toBeUndefined();
+  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });
 
 it('never shortens an ambiguous pre-upgrade deadline when toggling, including after a clock rollback', () => {

@@ -120,11 +120,10 @@ export class Services extends Catalog {
     return routine(row);
   }
 
-  private finishScan(r: RoutineScan, column: 'last_success_at' | 'next_run_at', time: number) {
+  private finishScan(r: RoutineScan, apply: () => void) {
     this.transaction(() => {
       if (!this.matchingScan(r, true)) return;
-      this.run(`UPDATE routines SET ${column}=? WHERE id=?`, TimestampSchema.parse(time), r.id);
-      if (column === 'next_run_at') this.setCadence(r.id, r.generation, null);
+      apply();
       this.run('UPDATE routine_scans SET active=0 WHERE routine_id=?', r.id);
     });
   }
@@ -158,6 +157,17 @@ export class Services extends Catalog {
       return { ...current, nextRunAt: next, generation };
     }),
 
+    detailCursor: {
+      read: (r: RoutineScan) => {
+        const row = this.get('SELECT after_pr FROM routine_detail_cursors WHERE routine_id=?', r.id);
+        return row ? Number(row.after_pr) : undefined;
+      },
+      stopAfter: (r: RoutineScan, pr: number) => this.finishScan(r, () => {
+        this.run(`INSERT INTO routine_detail_cursors (routine_id,after_pr) VALUES (?,?)
+          ON CONFLICT(routine_id) DO UPDATE SET after_pr=excluded.after_pr`, r.id, pr);
+      }),
+    },
+
     has: (r: RoutineScan, pr: number): boolean =>
       !!this.get('SELECT 1 FROM routine_items WHERE routine_id=? AND pr_number=?', r.id, pr),
 
@@ -171,8 +181,14 @@ export class Services extends Catalog {
       return true;
     }),
 
-    success: (r: RoutineScan, now: number) => this.finishScan(r, 'last_success_at', now),
-    defer: (r: RoutineScan, retryAt: number) => this.finishScan(r, 'next_run_at', retryAt),
+    success: (r: RoutineScan, now: number) => this.finishScan(r, () => {
+      this.run('UPDATE routines SET last_success_at=? WHERE id=?', TimestampSchema.parse(now), r.id);
+      this.run('DELETE FROM routine_detail_cursors WHERE routine_id=?', r.id);
+    }),
+    defer: (r: RoutineScan, retryAt: number) => this.finishScan(r, () => {
+      this.run('UPDATE routines SET next_run_at=? WHERE id=?', TimestampSchema.parse(retryAt), r.id);
+      this.setCadence(r.id, r.generation, null);
+    }),
   };
 
   private remember(snapshot: BrainSnapshot, now: number) {
