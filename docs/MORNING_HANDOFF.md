@@ -1,5 +1,7 @@
 # Turnstone 朝の引き継ぎ｜2026-12-13
 
+> 後続作業は [統合ブランチの引き継ぎ](RELAY_HANDOFF.md) を参照してください。この文書は朝の検証記録です。
+
 **起動・比較の基準**：[07f12aaa0946a5a3808f00bb55bc27c4672b678b](https://github.com/Hiroto555/turnstone-clone/commit/07f12aaa0946a5a3808f00bb55bc27c4672b678b)（[#46](https://github.com/Hiroto555/turnstone-clone/pull/46)・[#47](https://github.com/Hiroto555/turnstone-clone/pull/47) 統合後の main）。[GitHub Actions](https://github.com/Hiroto555/turnstone-clone/actions/runs/49016528639) の verify と electron は成功。[計画 §6](../Turnstone-overnight-plan.md) に沿った記録で、配布判定ではない。
 
 **main と合成版は別の検証。** 基準版は #47 まで。旧 Core の再取得防止、手動照会の重複解消、詳細 404 後の巡回再開、同一プロセス内の 429 待機対策を含むローカル合成版は **529/529**。GitHub・モデル・Codex CLI は模擬。Mac 実機・実認証・配布は未検証。
