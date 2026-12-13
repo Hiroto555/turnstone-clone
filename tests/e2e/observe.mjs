@@ -1,6 +1,21 @@
 import { subscribe } from 'node:diagnostics_channel';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { platform } from 'node:process';
 import { URLSearchParams } from 'node:url';
+
+// Keep native clicks and keystrokes out of the test profile on a shared Mac.
+// Playwright still drives the live renderer, including its focus and tab order.
+if (platform === 'darwin') {
+  const { app } = createRequire(import.meta.url)('electron');
+  app.on('browser-window-created', (_event, window) => {
+    window.setFocusable(false);
+    window.setIgnoreMouseEvents(true);
+    window.webContents.setBackgroundThrottling(false);
+    window.on('show', () => window.hide());
+    if (window.isVisible()) window.hide();
+  });
+}
 
 // Main only. Observe real forks and outgoing SSE headers, never the authorization field.
 const core = resolve(import.meta.dirname, '../../apps/desktop/dist/core.mjs');

@@ -41,6 +41,10 @@ export const test = base.extend<{ profile: string; app: ElectronApplication }>({
   },
   page: async ({ app }, use, info) => {
     const page = await app.firstWindow();
+    if (process.platform === 'darwin') {
+      const native = await app.browserWindow(page);
+      expect(await native.evaluate(win => [win.isVisible(), win.isFocusable()])).toEqual([false, false]);
+    }
     const errors: Error[] = [];
     page.on('pageerror', error => errors.push(error));
     try {
