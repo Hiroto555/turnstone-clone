@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,14 +8,31 @@ import { expect, type ElectronApplication } from '@playwright/test';
 import { addBot, answers, approve, button, launch, newThread, send, test } from './desktop.js';
 import { decide, importKey, services } from './providers.js';
 
-test.skip(process.platform !== 'linux', 'Uses Linux /proc to confirm fork suspension and exit');
+test.skip(!['linux', 'darwin'].includes(process.platform), 'Requires Linux /proc or macOS ps to verify fork state');
 
-function state(pid: number) {
+function inspect(pid: number) {
+  if (process.platform === 'darwin') {
+    const ps = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'pid=,ppid=,state=,lstart='],
+      { encoding: 'utf8', env: { LC_ALL: 'C' } });
+    if (ps.error) throw ps.error;
+    if (ps.status === 1 && !ps.stdout && !ps.stderr) {
+      // Only ESRCH confirms exit. A failed ps or a zombie is not a successful reap.
+      try { process.kill(pid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+        throw error;
+      }
+    }
+    // macOS can report ?E briefly while the orphan is exiting. Keep polling through it.
+    const row = ps.stdout.trim().match(/^(\d+)\s+(\d+)\s+([A-Z?])\S*\s+(.+)$/);
+    if (ps.status !== 0 || ps.stderr || !row || Number(row[1]) !== pid) throw new Error('Cannot verify Core PID');
+    return { parent: Number(row[2]), state: row[3], started: row[4] };
+  }
   try {
-    return readFileSync('/proc/' + pid + '/status', 'utf8').match(/^State:\s+(\w)/m)?.[1];
+    const status = readFileSync('/proc/' + pid + '/status', 'utf8');
+    return { parent: Number(status.match(/^PPid:\s+(\d+)/m)?.[1]),
+      state: status.match(/^State:\s+(\w)/m)?.[1], started: undefined };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return 'gone';
   }
 }
 
@@ -28,9 +46,25 @@ function observe(app: ElectronApplication) {
   });
 }
 
-async function stop(pid: number) {
-  process.kill(pid, 'SIGSTOP');
-  await expect.poll(() => state(pid), { intervals: [10] }).toBe('T');
+function core(app: ElectronApplication, pid: number) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) throw new Error('Invalid Core PID');
+  const original = inspect(pid);
+  if (!original || original.parent !== app.process().pid) throw new Error('Not a child of this test app');
+  // The old Core is reparented after SIGKILL. Keep checking its original start time on macOS.
+  const state = () => {
+    const current = inspect(pid);
+    if (!current) return 'gone';
+    if (current.started !== original.started) throw new Error('Core PID was reused');
+    return current.state;
+  };
+  return {
+    state,
+    async stop() {
+      process.kill(pid, 'SIGSTOP');
+      await expect.poll(state, { intervals: [10] }).toBe('T');
+    },
+    resume: () => state() === 'T' && process.kill(pid, 'SIGCONT'),
+  };
 }
 
 const prompt = (runId: string, attempt: number) => '実行 ' + runId + ' · 試行 ' + attempt;
@@ -38,7 +72,7 @@ const prompt = (runId: string, attempt: number) => '実行 ' + runId + ' · 試�
 for (const allow of [true, false]) {
   test('orphan wakes first at lease expiry: ' + (allow ? 'allow' : 'deny'), async ({ profile }) => {
     let app = await launch(profile);
-    let suspended: number | undefined;
+    let suspended: ReturnType<typeof core> | undefined;
     let db: DatabaseSync | undefined;
     try {
       const initial = await services(app);
@@ -68,8 +102,9 @@ for (const allow of [true, false]) {
       const lease = db.prepare(`SELECT p.pid, p.generation, l.owner, l.attempt, l.expires_at
         FROM leases l LEFT JOIN lease_processes p USING(run_id) WHERE run_id=?`);
       expect(lease.get(child)).toMatchObject({ pid: old, attempt: 1 });
-      suspended = old;
-      await stop(old);
+      const orphan = core(app, old);
+      suspended = orphan;
+      await orphan.stop();
       const original = lease.get(child)!;
       expect(original).toMatchObject({ pid: old, attempt: 1 });
       const exited = once(app.process(), 'exit');
@@ -100,7 +135,7 @@ for (const allow of [true, false]) {
       await expect(answers(page)).toHaveText(['Answer 1']);
       await button(page, 'Parent').click();
       await expect(page.getByText('waiting_for_child')).toBeVisible();
-      expect(state(old)).toBe('T');
+      expect(orphan.state()).toBe('T');
       expect(lease.get(child)).toEqual(original);
       expect(await pending()).toBe('');
 
@@ -108,20 +143,21 @@ for (const allow of [true, false]) {
       const expiry = Number(original.expires_at);
       await delay(expiry - Date.now() - 300);
       let crashEvidence;
+      const replacement = core(app, pid);
       try {
-        await stop(pid);
+        await replacement.stop();
         await delay(expiry - Date.now() + 10);
         expect(Date.now()).toBeGreaterThan(expiry);
         expect(lease.get(child)).toEqual(original);
-        process.kill(old, 'SIGCONT');
+        expect(orphan.resume()).toBe(true);
         suspended = undefined;
-        await expect.poll(() => state(old), { intervals: [10, 25, 50] }).toBe('gone');
+        await expect.poll(orphan.state, { intervals: [10, 25, 50] }).toBe('gone');
         // A clean close deletes only the process evidence, not the expired lease.
         const retired = lease.get(child)!;
         crashEvidence = retired.pid !== null;
         expect(retired).toEqual(crashEvidence ? original : { ...original, pid: null, generation: null });
       } finally {
-        if (state(pid) === 'T') process.kill(pid, 'SIGCONT');
+        replacement.resume();
       }
 
       await expect.poll(pending).toContain(prompt(child, 2));
@@ -168,7 +204,7 @@ for (const allow of [true, false]) {
       expect(db.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
     } finally {
       db?.close();
-      if (suspended && state(suspended) === 'T') process.kill(suspended, 'SIGCONT');
+      suspended?.resume();
       if (app.process().signalCode !== 'SIGKILL') await app.close();
     }
   });
