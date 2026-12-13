@@ -62,9 +62,14 @@ export const answers = (page: Page) => page.getByRole('log').locator('article.as
 
 export async function addBot(page: Page, name: string, provider = 'mock') {
   await button(page, 'Bot を追加').click();
-  await page.getByLabel('名前').fill(name);
-  await page.getByLabel('プロバイダー').selectOption(provider);
+  const dialog = page.getByRole('dialog', { name: 'Bot を作成' });
+  await dialog.getByLabel('プロバイダー').selectOption(provider);
+  const field = dialog.getByLabel('名前', { exact: true });
+  await field.click();
+  await field.fill(name);
+  await expect(field).toHaveValue(name);
   await button(page, '作成する').click();
+  await expect(dialog).toHaveCount(0);
   await expect(button(page, name)).toHaveAttribute('aria-pressed', 'true');
 }
 
