@@ -45,7 +45,8 @@ export const test = base.extend<{ profile: string; app: ElectronApplication }>({
     page.on('pageerror', error => errors.push(error));
     try {
       await expect(page).toHaveURL(pathToFileURL(join(desktop, 'dist/renderer/index.html')).href);
-      await expect(page.getByRole('status')).toHaveText('接続済み');
+      await expect(page.getByRole('navigation').getByRole('status')).toHaveText('接続済み');
+      await expect(page.locator('.workspace .banner')).toHaveCount(0);
       await use(page);
       expect(errors).toEqual([]);
     } finally {
@@ -76,7 +77,7 @@ export async function addBot(page: Page, name: string, provider = 'mock') {
 export async function newThread(page: Page) {
   await button(page, '新規スレッド').click();
   await expect(message(page)).toHaveValue('');
-  await expect(page.getByRole('status')).toHaveText('接続済み');
+  await expect(page.getByRole('navigation').getByRole('status')).toHaveText('接続済み');
   return page.getByLabel('スレッド', { exact: true }).inputValue();
 }
 

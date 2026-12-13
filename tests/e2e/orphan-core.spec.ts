@@ -77,7 +77,7 @@ for (const allow of [true, false]) {
     try {
       const initial = await services(app);
       const first = await app.firstWindow();
-      await expect(first.getByRole('status')).toHaveText('接続済み');
+      await expect(first.getByRole('navigation').getByRole('status')).toHaveText('接続済み');
       expect(await app.evaluate(({ app }) => app.getPath('userData'))).toBe(profile);
       await importKey(first, initial, 'openai');
       await importKey(first, initial, 'github');

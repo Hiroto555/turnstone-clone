@@ -32,6 +32,7 @@ test('a failed status poll reloads the catalog without switching the initial thr
   await expect(selector(page).locator('option')).toHaveCount(1);
   await interrupt(app, 'info');
   await expect(status(page)).toHaveText('再接続中');
+  await expect(page.locator('.workspace .banner')).toContainText('Core に再接続しています。');
   await expect(button(page, '新規スレッド')).toBeDisabled();
   await message(page).fill('再接続中に編集したメモ');
   await expect(status(page)).toHaveText('接続済み');
