@@ -44,7 +44,8 @@ export function ProviderCard({ auth, busy, failed, action }: {
 
 function Provider({ api, provider }: { api: WorkspaceBridge; provider: AuthStatus['provider'] }) {
   const [auth, setAuth] = useState<AuthStatus>();
-  const [operation, setOperation] = useState<'signIn' | 'signOut' | 'status'>();
+  const [operation, setOperation] = useState<'signIn' | 'signOut'>();
+  const [recheck, setRecheck] = useState(0);
   const sequence = useRef(0);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -60,13 +61,18 @@ function Provider({ api, provider }: { api: WorkspaceBridge; provider: AuthStatu
     };
     void refresh();
     return () => { active = false; clearTimeout(timer); };
-  }, [api, provider, operation]);
-  if (!auth) return <p>{names[provider]} を確認中…</p>;
-  if (operation === 'signOut' || operation === 'status') return <p role="status">{names[provider]} を確認中…</p>;
+  }, [api, provider, operation, recheck]);
+  if (!auth && !recheck) return <p>{names[provider]} を確認中…</p>;
+  if (!auth || operation === 'signOut') return <p role="status">{names[provider]} を確認中…</p>;
   return <ProviderCard auth={auth} busy={!!operation} failed={failed} action={async name => {
     const current = ++sequence.current;
-    setOperation(name);
     setFailed(false);
+    if (name === 'status') {
+      setAuth(undefined);
+      setRecheck(current);
+      return;
+    }
+    setOperation(name);
     try {
       const result = await api[name](provider);
       if (current === sequence.current) setAuth(result);
