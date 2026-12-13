@@ -135,10 +135,17 @@ export class Services extends Catalog {
       read: (connection: string) => Number(this.get(
         'SELECT blocked_until FROM github_cooldowns WHERE connection=?', connection,
       )?.blocked_until ?? 0),
-      extend: (connection: string, until: number) => {
-        this.run(`INSERT INTO github_cooldowns (connection, blocked_until) VALUES (?,?)
-          ON CONFLICT(connection) DO UPDATE SET blocked_until=max(blocked_until,excluded.blocked_until)`,
-        connection, TimestampSchema.parse(until));
+      readElapsed: (connection: string, boot: string) => Number(this.get(
+        'SELECT elapsed_until FROM github_cooldowns WHERE connection=? AND boot_key=?', connection, boot,
+      )?.elapsed_until ?? 0),
+      extend: (connection: string, until: number, timer?: { boot: string; until: number }) => {
+        this.run(`INSERT INTO github_cooldowns (connection, blocked_until, boot_key, elapsed_until) VALUES (?,?,?,?)
+          ON CONFLICT(connection) DO UPDATE SET blocked_until=max(blocked_until,excluded.blocked_until),
+            boot_key=coalesce(excluded.boot_key,boot_key),
+            elapsed_until=CASE WHEN excluded.boot_key IS NULL THEN elapsed_until
+              WHEN excluded.boot_key=boot_key THEN max(elapsed_until,excluded.elapsed_until)
+              ELSE excluded.elapsed_until END`,
+        connection, TimestampSchema.parse(until), timer?.boot ?? null, timer ? TimestampSchema.parse(timer.until) : null);
       },
     },
 

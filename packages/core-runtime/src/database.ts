@@ -135,7 +135,8 @@ export class Ledger {
   private migrate(initialVersion: number) {
     const hasRecovery = () => this.get(`SELECT count(*) n FROM sqlite_schema WHERE type='table'
       AND name IN ('lease_processes','crash_recoveries')`)!.n === 2;
-    if (initialVersion === 2 && hasRecovery() && this.get(`SELECT count(*) n FROM sqlite_schema
+    const hasElapsed = () => this.get("SELECT 1 FROM pragma_table_info('github_cooldowns') WHERE name='elapsed_until'");
+    if (initialVersion === 2 && hasRecovery() && hasElapsed() && this.get(`SELECT count(*) n FROM sqlite_schema
       WHERE type='table' AND name IN ('routine_scans','github_cooldowns','legacy_routine_deadlines',
         'routine_cadence','routine_detail_cursors')`)!.n === 5) return;
     this.db.exec('BEGIN IMMEDIATE');
@@ -168,6 +169,11 @@ export class Ledger {
         connection TEXT PRIMARY KEY,
         blocked_until INTEGER NOT NULL CHECK (blocked_until BETWEEN 0 AND 9007199254740991)
       ) STRICT`);
+      // Recheck under the migration lock. Old wall-only deadlines have no known boot.
+      if (!hasElapsed()) this.db.exec(`
+        ALTER TABLE github_cooldowns ADD COLUMN boot_key TEXT;
+        ALTER TABLE github_cooldowns ADD COLUMN elapsed_until INTEGER
+          CHECK (elapsed_until BETWEEN 0 AND 9007199254740991)`);
       // Old schedules don't distinguish normal cadence, clock corrections and Retry-After.
       if (!this.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='legacy_routine_deadlines'")) {
         this.db.exec(`CREATE TABLE legacy_routine_deadlines (

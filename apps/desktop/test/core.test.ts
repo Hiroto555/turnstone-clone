@@ -152,7 +152,8 @@ async function buildCore() {
       { find: /^\.\.\/\.\.\/\.\.\/packages\/(brain|core-runtime|providers)\/dist\/index\.js$/,
         replacement: resolve(root, '../../packages/$1/src/index.ts') },
     ] },
-    ssr: { noExternal: ['yaml'] },
+    // Resolve zod relative to the built shared package, never from an ancestor of the checkout.
+    ssr: { external: ['@turnstone/shared'], noExternal: ['yaml'] },
     build: { ssr: join(root, 'src/core.mjs'), outDir: directory, emptyOutDir: false,
       rolldownOptions: { output: { entryFileNames: 'core.mjs' } } },
   });

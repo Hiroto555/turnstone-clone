@@ -81,9 +81,25 @@ export class Vault {
         throw error;
       }
     },
-    extend: (connection: string, until: number) => {
+    readElapsed: (connection: string, boot: string): number => {
+      // A single sidecar per connection keeps the numeric wall file readable by older versions.
+      try {
+        const value = readFileSync(this.deadlineFile(connection) + '.clock', 'utf8');
+        const match = /^([a-f0-9]{64}):(\d+)$/.exec(value);
+        if (!match || !Number.isSafeInteger(Number(match[2]))) throw new Error('Unavailable');
+        return match[1] === boot ? Number(match[2]) : 0;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw error;
+      }
+    },
+    extend: (connection: string, until: number, timer?: { boot: string; until: number }) => {
       if (!Number.isSafeInteger(until) || until < 0) throw new Error('Unavailable');
       if (until > this.githubCooldown.read(connection)) this.replace(this.deadlineFile(connection), Buffer.from(String(until)));
+      if (timer && timer.until > this.githubCooldown.readElapsed(connection, timer.boot)) {
+        if (!/^[a-f0-9]{64}$/.test(timer.boot) || !Number.isSafeInteger(timer.until)) throw new Error('Unavailable');
+        this.replace(this.deadlineFile(connection) + '.clock', Buffer.from(timer.boot + ':' + timer.until));
+      }
     },
   };
 

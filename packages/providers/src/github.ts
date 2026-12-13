@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MAX_RETRY_AFTER_MS, PullRequestSchema, RepositorySchema, type GitHubReader, type PullRequest,
@@ -16,8 +18,25 @@ export interface GitHubCooldown {
   /** Stable across reopen, private to the process performing the GET. */
   processScope?(): string;
   read(connection: string): number;
+  readElapsed?(connection: string, boot: string): number;
   /** Atomically retain the later deadline, independent of any routine or scan. */
-  extend(connection: string, until: number): void;
+  extend(connection: string, until: number, timer?: { boot: string; until: number }): void;
+}
+
+// Only compare hrtime across processes when the kernel confirms the same boot.
+// A wall-derived boot time changes precisely when this extra guard is needed.
+let boot: string | null | undefined;
+function systemBoot(): string | null {
+  if (boot !== undefined) return boot;
+  try {
+    const id = process.platform === 'linux' ? readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+      : process.platform === 'darwin' ? execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500,
+      }) : '';
+    const uuid = id.trim().toLowerCase();
+    if (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(uuid)) return boot = uuid;
+  } catch { /* A restricted environment can still use the wall and process deadlines. */ }
+  return boot = null;
 }
 
 type Limit = { wall: number; elapsed: number; cleanup?: NodeJS.Timeout };
@@ -28,6 +47,7 @@ interface Gate {
   cooldown: GitHubCooldown | undefined;
   limits: Map<string, Limit>;
   key: string;
+  boot: string | undefined;
 }
 
 function remember({ limits, key }: Gate, limit: Limit) {
@@ -60,6 +80,8 @@ export interface GitHubOptions {
   timeoutMs?: number;
   now?: () => number;
   elapsed?: () => number;
+  /** Opt an injected elapsed clock into persistence only if it shares this origin across processes. */
+  bootId?: string;
   cooldown?: GitHubCooldown;
 }
 
@@ -93,7 +115,7 @@ export class GitHubPullRequestReader implements GitHubReader {
   private readonly limits = new Map<string, Limit>();
   constructor(private readonly options: GitHubOptions = {}) {
     this.now = options.now ?? Date.now;
-    this.elapsed = options.elapsed ?? options.now ?? (() => performance.now());
+    this.elapsed = options.elapsed ?? options.now ?? (() => Number(process.hrtime.bigint() / 1_000_000n));
   }
 
   canRead(repository: string, method = 'GET', url = this.listUrl(repository)) {
@@ -156,11 +178,12 @@ export class GitHubPullRequestReader implements GitHubReader {
     return result;
   }
 
-  private checkLimit({ connection, cooldown, limits, key }: Gate) {
+  private checkLimit({ connection, cooldown, limits, key, boot }: Gate) {
     const local = limits.get(key);
     const wall = Math.max(local?.wall ?? 0, cooldown?.read(connection) ?? 0);
+    const elapsed = Math.max(local?.elapsed ?? 0, boot ? cooldown?.readElapsed?.(connection, boot) ?? 0 : 0);
     const now = this.now();
-    const wait = Math.ceil(Math.max(wall - now, (local?.elapsed ?? 0) - this.elapsed()));
+    const wait = Math.ceil(Math.max(wall - now, elapsed - this.elapsed()));
     // A local recheck is not a new server response. Never project elapsed time
     // onto a corrected wall clock and persist that projection as a new deadline.
     if (wait > 0) throw new GitHubCooldownError(wait, wall);
@@ -176,8 +199,9 @@ export class GitHubPullRequestReader implements GitHubReader {
     const extend = (wait: number) => {
       const local = limits.get(key);
       const wall = Math.max(local?.wall ?? 0, now + wait);
-      remember(gate, { wall, elapsed: Math.max(local?.elapsed ?? 0, this.elapsed() + wait) });
-      cooldown?.extend(connection, wall);
+      const elapsed = Math.max(local?.elapsed ?? 0, this.elapsed() + wait);
+      remember(gate, { wall, elapsed });
+      cooldown?.extend(connection, wall, gate.boot ? { boot: gate.boot, until: Math.ceil(elapsed) } : undefined);
     };
     try {
       checkStatus(response, reference);
@@ -223,9 +247,13 @@ export class GitHubPullRequestReader implements GitHubReader {
         combined.throwIfAborted();
         if (!this.canRead(repository, 'GET', path)) throw new ProviderError('auth_required');
         const scope = cooldown?.processScope?.();
+        const origin = cooldown?.readElapsed && (this.options.bootId ??
+          (this.options.now || this.options.elapsed ? null : systemBoot()));
+        // Bind the opaque tag to the connection. Neither it nor the kernel UUID crosses IPC.
+        const boot = origin ? createHash('sha256').update(connection + ':' + origin).digest('hex') : undefined;
         const gate = {
-          connection, cooldown, limits: scope === undefined ? this.limits : processLimits,
-          key: scope === undefined ? connection : scope + ':' + connection,
+          connection, cooldown, boot, limits: scope === undefined ? this.limits : processLimits,
+          key: scope === undefined ? connection : scope + ':' + (boot ?? connection),
         };
         this.checkLimit(gate);
         // Record response headers even when a cancelled consumer no longer needs the body.
