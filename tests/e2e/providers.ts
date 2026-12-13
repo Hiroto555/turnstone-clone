@@ -4,10 +4,14 @@ import { button } from './desktop.js';
 
 // Only replace OS interactions and off-machine HTTP in Main. The renderer, IPC,
 // vault files, provider adapters, scheduler and Core loopback run unchanged.
-export async function services(app: ElectronApplication) {
-  return app.evaluateHandle(({ clipboard, dialog, safeStorage, shell }) => {
+export async function services(app: ElectronApplication, saved?: { openai: string; github: string }) {
+  return app.evaluateHandle(({ clipboard, dialog, safeStorage, shell }, saved) => {
     const keys = { openai: 'sk-' + crypto.randomUUID(), github: 'ghp_' + crypto.randomUUID() };
     const keyring = new Map<string, string>();
+    if (saved) {
+      keyring.set(saved.openai, keys.openai);
+      keyring.set(saved.github, keys.github);
+    }
     let respond: ((allow: boolean) => void) | undefined;
     let finishLogin: () => void;
     const browser = new Promise<void>(resolve => { finishLogin = resolve; });
@@ -96,7 +100,7 @@ export async function services(app: ElectronApplication) {
       throw new Error('Unexpected external request');
     };
     return state;
-  });
+  }, saved);
 }
 
 export type Services = Awaited<ReturnType<typeof services>>;

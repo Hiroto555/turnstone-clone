@@ -99,6 +99,7 @@ export class Services extends Catalog {
     // Avoid writer admission on ordinary ticks. Recheck both the clock and generation under the lock.
     if (!this.get(futureBases + ' LIMIT 1', tick)) return;
     this.transaction(dbNow => {
+      if (!this.canClaim()) return;
       const now = Math.max(tick, dbNow);
       for (const row of this.db.prepare(futureBases).all(now)) {
         const id = String(row.id);
@@ -112,6 +113,7 @@ export class Services extends Catalog {
 
   // Read under the same writer lock as the effect: a toggle can reuse next_run_at.
   private matchingScan(r: RoutineScan, requireActive: boolean) {
+    if (!this.canClaim()) return;
     const row = this.get(scans + ' WHERE r.id=? AND r.enabled=1', r.id);
     if (!row || row.generation !== r.generation || row.next_run_at !== r.nextRunAt ||
       row.repository !== r.repository || (requireActive && row.active !== 1)) return;
